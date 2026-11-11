@@ -832,9 +832,9 @@
                                 <input type="hidden" id="req-meca-validez" value="5 días">
                             </div>
 
-                            <!-- vi. Planta de Cargill -->
+                            <!-- v. Planta / Sector -->
                             <div id="row-meca-planta" style="display: grid; grid-template-columns: 240px 1fr; gap: 10px; align-items: center;">
-                                <label id="lbl-meca-planta" style="font-size: 12px; font-style: italic; font-weight: 700; color: rgba(255,255,255,0.75);">vi. <u>Planta de Cargill:</u></label>
+                                <label id="lbl-meca-planta" style="font-size: 12px; font-style: italic; font-weight: 700; color: rgba(255,255,255,0.75);">v. <u>Planta / Sector:</u></label>
                                 <div style="position: relative; width: 100%;">
                                     <select id="req-meca-planta" style="width: 100%; box-sizing: border-box; background: #0f172a; color: #ffffff; border: 1.5px solid rgba(234, 179, 8, 0.35); border-radius: 6px; padding: 8px 45px 8px 12px; font-size: 13px; font-weight: 700; cursor: pointer; appearance: none; -webkit-appearance: none;" onchange="if(typeof window.recalcularPreciosPorPlanta === 'function') window.recalcularPreciosPorPlanta()" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('req-meca-fecha-inicio')?.focus();}">
                                         <option value="PPA" style="background: #0f172a; color: #ffffff;">PPA</option>
@@ -1078,7 +1078,7 @@
                             <strong id="summary-meca-validez" style="color: white;">-</strong>
                         </div>
                         <div>
-                            <span style="color: var(--text-muted); font-size: 11px; display: block; margin-bottom: 2px;">PLANTA DE CARGILL</span>
+                            <span style="color: var(--text-muted); font-size: 11px; display: block; margin-bottom: 2px;">PLANTA / SECTOR</span>
                             <strong id="summary-meca-planta" style="color: white;">-</strong>
                         </div>
                         <div>
@@ -3177,9 +3177,9 @@
             }
         } catch(e) {}
     </script>
-    <script src="app.js?v=561"></script>
+    <script src="app.js?v=566"></script>
 
     <!-- Sistema de Presencia, Grupos y Chat Interno en Tiempo Real -->
-    <script src="chat_system.js?v=8"></script>
+    <script src="chat_system.js?v=9"></script>
 </body>
 </html>

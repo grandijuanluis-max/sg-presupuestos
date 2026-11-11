@@ -3387,7 +3387,7 @@ function updateTipoPresupuestoBadge() {
     if (lblProv) lblProv.innerHTML = isElec ? 'ii. <u>Nombre del Proveedor:</u>' : 'ii. <u>Nombre del Proveedor:</u>';
     if (lblFecha) lblFecha.innerHTML = isElec ? 'iii. <u>Fecha de Oferta:</u>' : 'iii. <u>Fecha de Oferta:</u>';
     if (lblVal) lblVal.innerHTML = isElec ? 'iv. <u>Validez de la Oferta:</u>' : 'iv. <u>Validez de la Oferta:</u>';
-    if (lblPlanta) lblPlanta.innerHTML = isElec ? 'v. <u>Planta de Cargill:</u>' : 'v. <u>Planta de Cargill:</u>';
+    if (lblPlanta) lblPlanta.innerHTML = isElec ? 'v. <u>Planta / Sector:</u>' : 'v. <u>Planta / Sector:</u>';
     if (lblInicio) lblInicio.innerHTML = isElec ? 'vi. <u>Fecha estimada de Inicio:</u>' : 'vi. <u>Fecha estimada de Inicio:</u>';
     if (lblDuracion) lblDuracion.innerHTML = isElec ? 'vii. <u>Duración estimada:</u>' : 'vii. <u>Duración estimada:</u>';
     if (lblFin) lblFin.innerHTML = isElec ? 'viii. <u>Plazo Máximo de Finalización:</u>' : 'viii. <u>Plazo Máximo de Finalización:</u>';

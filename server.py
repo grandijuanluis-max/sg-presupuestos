@@ -512,18 +512,18 @@ class SGBackendHandler(SimpleHTTPRequestHandler):
                 "avance_porcentaje_acumulado": float(p.get("avance_porcentaje_acumulado") or 0),
                 "facturado_porcentaje": float(p.get("facturado_porcentaje") or 0),
                 "monto_facturado": float(p.get("monto_facturado") or 0),
-                "nro_ot": str(p.get("nro_ot") or p.get("meca_nro_ot") or "").strip(),
-                "denominacion": str(p.get("denominacion") or p.get("meca_denominacion") or p.get("motivo") or "").strip(),
+                "nro_ot": str(p.get("meca_nro_ot") or p.get("nro_ot") or "").strip(),
+                "denominacion": str(p.get("meca_denominacion") or p.get("denominacion") or p.get("motivo") or "").strip(),
                 "planta": planta_val,
-                "proveedor": str(p.get("proveedor") or p.get("meca_proveedor") or "SG MONTAJES SRL").strip(),
-                "fecha_oferta": p.get("fecha_oferta") or "",
-                "validez": p.get("validez") or "",
-                "fecha_inicio": p.get("fecha_inicio") or "",
-                "duracion": p.get("duracion") or "",
-                "fecha_fin": p.get("fecha_fin") or "",
-                "propuesta": p.get("propuesta") or "",
-                "personal": p.get("personal") or "",
-                "exclusiones": p.get("exclusiones") or ""
+                "proveedor": str(p.get("meca_proveedor") or p.get("proveedor") or "SG MONTAJES SRL").strip(),
+                "fecha_oferta": str(p.get("meca_fecha_oferta") or p.get("fecha_oferta") or "").strip(),
+                "validez": str(p.get("meca_validez") or p.get("validez") or "").strip(),
+                "fecha_inicio": str(p.get("meca_fecha_inicio") or p.get("fecha_inicio") or "").strip(),
+                "duracion": str(p.get("meca_duracion") or p.get("duracion") or "").strip(),
+                "fecha_fin": str(p.get("meca_fecha_fin") or p.get("fecha_fin") or "").strip(),
+                "propuesta": str(p.get("meca_propuesta") or p.get("propuesta") or "").strip(),
+                "personal": str(p.get("meca_personal") or p.get("personal") or "").strip(),
+                "exclusiones": str(p.get("meca_exclusiones") or p.get("exclusiones") or "").strip()
             }
 
             res_pres = supabase_request("presupuestos", method="POST", data=[pres_row])
@@ -534,6 +534,7 @@ class SGBackendHandler(SimpleHTTPRequestHandler):
 
             raw_items = p.get("items") or []
             if isinstance(raw_items, list) and len(raw_items) > 0:
+                supabase_request(f"presupuesto_items?presupuesto_id=eq.{p_id}", method="DELETE")
                 item_rows = []
                 for idx, it in enumerate(raw_items):
                     cant = float(it.get("cantidad") if it.get("cantidad") not in ("-", None, "") else 1)

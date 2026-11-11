@@ -278,46 +278,277 @@
         }
     }
 
+    const CHAT_LOCAL_HISTORY_KEY = 'sg_chat_messages_history';
+    const CHAT_PENDING_SYNC_KEY = 'sg_chat_pending_sync_v1';
+    const CHAT_FALLBACK_ALERT_EMAILS = ['cotizaciones@sgmontajes.com.ar', 'melanidaiana28@gmail.com'];
+
+    function getPendingChatMessages() {
+        try {
+            const raw = localStorage.getItem(CHAT_PENDING_SYNC_KEY);
+            const parsed = raw ? JSON.parse(raw) : [];
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function savePendingChatMessages(list) {
+        try {
+            localStorage.setItem(CHAT_PENDING_SYNC_KEY, JSON.stringify((list || []).slice(-100)));
+        } catch (e) {}
+    }
+
+    function addPendingChatMessage(msg) {
+        if (!msg || !msg.id) return;
+        const current = getPendingChatMessages().filter(m => m && m.id !== msg.id);
+        current.push(msg);
+        savePendingChatMessages(current);
+    }
+
+    function removePendingChatMessage(msgId) {
+        if (!msgId) return;
+        const filtered = getPendingChatMessages().filter(m => m && m.id !== msgId);
+        savePendingChatMessages(filtered);
+    }
+
+    async function persistChatRowToSupabase(client, row) {
+        if (!client || !row || !row.id) return { error: { message: 'Supabase no disponible' } };
+        try {
+            if (typeof client.from('notificaciones').upsert === 'function') {
+                const res = await client.from('notificaciones').upsert([row], { onConflict: 'id' });
+                if (!res || !res.error) return res || { error: null };
+                // Fallback si el esquema remoto difiere en timestamp
+                const retryRow = {
+                    id: row.id,
+                    user_id: row.user_id || 'all',
+                    message: row.message,
+                    read: !!row.read,
+                    task_id: row.task_id
+                };
+                return await client.from('notificaciones').upsert([retryRow], { onConflict: 'id' });
+            }
+            return await client.from('notificaciones').insert([row]);
+        } catch (err) {
+            return { error: err };
+        }
+    }
+
+    async function flushPendingChatMessages() {
+        const client = getSupabase();
+        const pending = getPendingChatMessages();
+        if (!client || pending.length === 0) return;
+
+        for (const msg of pending) {
+            if (!msg || !msg.id || !msg.text) {
+                if (msg && msg.id) removePendingChatMessage(msg.id);
+                continue;
+            }
+            const row = {
+                id: msg.id,
+                user_id: String(msg.senderId || 'all'),
+                message: JSON.stringify(msg),
+                read: !!msg.read,
+                timestamp: msg.timestamp || new Date().toISOString(),
+                task_id: 'internal_chat'
+            };
+            const res = await persistChatRowToSupabase(client, row);
+            if (!res || !res.error) {
+                removePendingChatMessage(msg.id);
+            } else {
+                console.warn('Aviso reintentando sync de mensaje en Supabase:', res.error);
+            }
+        }
+    }
+
+    function normalizeUserEmail(user) {
+        if (!user) return '';
+        const raw = String(user.email || '').trim();
+        const uname = String(user.username || '').trim().toLowerCase();
+        if ((!raw || /@empresa\.com$/i.test(raw)) && (uname === 'mel' || uname === 'melani')) {
+            return 'melanidaiana28@gmail.com';
+        }
+        if (!raw || /@empresa\.com$/i.test(raw)) return '';
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) return '';
+        return raw;
+    }
+
+    function resolveChatEmailRecipients(messageObj, senderUser, recipientUser, targetGroup) {
+        const deduped = [];
+        const seen = new Set();
+        const addEmail = (email) => {
+            const clean = String(email || '').trim();
+            if (!clean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) || /@empresa\.com$/i.test(clean)) return;
+            const key = clean.toLowerCase();
+            if (!seen.has(key)) {
+                seen.add(key);
+                deduped.push(clean);
+            }
+        };
+
+        const senderId = senderUser ? String(senderUser.id) : String(messageObj.senderId || '');
+        const senderEmail = normalizeUserEmail(senderUser).toLowerCase();
+        const allUsers = getAllUsers();
+        const type = messageObj.type;
+
+        if (type === 'dm') {
+            const recEmail = normalizeUserEmail(recipientUser);
+            if (recEmail) addEmail(recEmail);
+            const recUname = recipientUser ? String(recipientUser.username || '').trim().toLowerCase() : '';
+            if (recUname === 'mel' || recUname === 'melani') {
+                addEmail('melanidaiana28@gmail.com');
+                addEmail('cotizaciones@sgmontajes.com.ar');
+            }
+            if (deduped.length === 0) {
+                CHAT_FALLBACK_ALERT_EMAILS.forEach(addEmail);
+            }
+        } else if (type === 'group') {
+            const memberIds = targetGroup && Array.isArray(targetGroup.members)
+                ? targetGroup.members.map(String)
+                : [];
+            allUsers.forEach(u => {
+                if (memberIds.includes(String(u.id)) && String(u.id) !== senderId) {
+                    const em = normalizeUserEmail(u);
+                    if (em && em.toLowerCase() !== senderEmail) addEmail(em);
+                }
+            });
+            addEmail('cotizaciones@sgmontajes.com.ar');
+            const senderUname = senderUser ? String(senderUser.username || '').trim().toLowerCase() : '';
+            if (senderUname !== 'mel' && senderUname !== 'melani') {
+                addEmail('melanidaiana28@gmail.com');
+            }
+        } else {
+            // Canal #General: notificar al equipo + casillas administrativas verificadas
+            allUsers.forEach(u => {
+                if (String(u.id) !== senderId) {
+                    const em = normalizeUserEmail(u);
+                    if (em && em.toLowerCase() !== senderEmail) addEmail(em);
+                }
+            });
+            addEmail('cotizaciones@sgmontajes.com.ar');
+            const senderUname = senderUser ? String(senderUser.username || '').trim().toLowerCase() : '';
+            if (senderUname !== 'mel' && senderUname !== 'melani') {
+                addEmail('melanidaiana28@gmail.com');
+            }
+        }
+
+        if (deduped.length === 0) {
+            CHAT_FALLBACK_ALERT_EMAILS.forEach(addEmail);
+        }
+        return deduped;
+    }
+
+    async function notifyChatMessageByEmail(messageObj, senderUser, recipientUser, targetGroup) {
+        if (!messageObj || !messageObj.text) return { success: false, skipped: true };
+
+        const recipients = resolveChatEmailRecipients(messageObj, senderUser, recipientUser, targetGroup);
+        if (!recipients.length) return { success: false, skipped: true };
+
+        const senderLabel = messageObj.senderUsername || 'Usuario';
+        const senderRole = messageObj.senderRole || 'Equipo SG Montajes';
+        const sentAt = new Date(messageObj.timestamp || Date.now()).toLocaleString('es-AR', {
+            dateStyle: 'short',
+            timeStyle: 'short'
+        });
+
+        let convLabel = '#General (Todo el equipo)';
+        let subject = `💬 Chat Interno (#General) — Mensaje de ${senderLabel}`;
+        if (messageObj.type === 'dm') {
+            const recName = messageObj.recipientUsername || (recipientUser && recipientUser.username) || 'Colega';
+            convLabel = `Mensaje privado para ${recName}`;
+            subject = `💬 Chat Privado — ${senderLabel} te envió un mensaje`;
+        } else if (messageObj.type === 'group') {
+            const grpName = messageObj.groupName || (targetGroup && targetGroup.name) || 'Grupo';
+            convLabel = `Grupo "${grpName}"`;
+            subject = `💬 Chat Grupo "${grpName}" — Mensaje de ${senderLabel}`;
+        }
+
+        const safeTextHtml = escapeHtml(messageObj.text).replace(/\r?\n/g, '<br>');
+        const html = `
+            <div style="font-family: Arial, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, sans-serif; max-width: 620px; margin: auto; padding: 22px; border: 1px solid #cbd5e1; border-radius: 12px; background: #ffffff; color: #0f172a;">
+                <div style="border-bottom: 2px solid #0284c7; padding-bottom: 12px; margin-bottom: 16px;">
+                    <h2 style="margin: 0; font-size: 18px; color: #0f172a;">SG MONTAJES S.R.L. — Aviso de Chat Interno</h2>
+                    <p style="margin: 4px 0 0 0; font-size: 12px; color: #64748b;">Notificación automática de nuevo mensaje registrado en el sistema</p>
+                </div>
+                <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+                    <tr>
+                        <td style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0; width: 35%; color: #475569; font-weight: 700;">De:</td>
+                        <td style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0; color: #0f172a; font-weight: 700;">${escapeHtml(senderLabel)} <span style="font-weight: 400; color: #64748b;">(${escapeHtml(senderRole)})</span></td>
+                    </tr>
+                    <tr>
+                        <td style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0; color: #475569; font-weight: 700;">Conversación:</td>
+                        <td style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0; color: #0284c7; font-weight: 700;">${escapeHtml(convLabel)}</td>
+                    </tr>
+                    <tr>
+                        <td style="padding: 9px 12px; color: #475569; font-weight: 700;">Fecha y hora:</td>
+                        <td style="padding: 9px 12px; color: #334155;">${escapeHtml(sentAt)}</td>
+                    </tr>
+                </table>
+                <div style="background: #f0f9ff; border: 1px solid #bae6fd; border-left: 4px solid #0284c7; border-radius: 6px; padding: 14px 16px; font-size: 14px; line-height: 1.55; color: #0f172a;">
+                    ${safeTextHtml}
+                </div>
+                <p style="margin: 16px 0 0 0; font-size: 11px; color: #94a3b8; text-align: center;">
+                    Este aviso fue generado automáticamente por el Chat Interno de SG Montajes S.R.L.
+                </p>
+            </div>
+        `;
+
+        const text = `SG Montajes S.R.L. — Aviso de Chat Interno\nDe: ${senderLabel} (${senderRole})\nConversación: ${convLabel}\nFecha: ${sentAt}\n\nMensaje:\n${messageObj.text}`;
+
+        if (typeof window !== 'undefined' && typeof window.enviarEmailBackend === 'function') {
+            const res = await window.enviarEmailBackend({
+                to: recipients,
+                subject: subject,
+                html: html,
+                text: text
+            });
+            if (res && res.success) {
+                console.log('📧 Aviso de chat enviado a:', recipients.join(', '));
+            } else {
+                console.warn('⚠️ No se pudo enviar el aviso por correo del chat:', res ? res.error : 'Sin respuesta');
+            }
+            return res;
+        }
+        return { success: false, error: 'enviarEmailBackend no disponible' };
+    }
+
     // --- CARGAR HISTORIAL DE MENSAJES Y GRUPOS DESDE SUPABASE ---
     async function loadMessagesFromDb() {
-        // Reset único de mensajes anteriores solicitado por el usuario
+        // Cargar caché local + cola pendiente sin borrar historial previo
         try {
-            const hasCleaned = localStorage.getItem('sg_chat_reset_v20261105');
-            if (!hasCleaned) {
-                localStorage.removeItem('sg_chat_messages_history');
-                ChatState.messages = [];
-                localStorage.setItem('sg_chat_reset_v20261105', 'true');
-                const client = getSupabase();
-                if (client) {
-                    await client.from('notificaciones').delete().eq('task_id', 'internal_chat');
-                    console.log('🧹 Chat reseteado en Supabase y localmente.');
-                }
-                renderMessages();
-                return;
-            }
-        } catch(e) {}
-
-        try {
-            const cached = localStorage.getItem('sg_chat_messages_history');
+            const cached = localStorage.getItem(CHAT_LOCAL_HISTORY_KEY);
             if (cached) {
                 const parsed = JSON.parse(cached);
                 if (Array.isArray(parsed)) {
-                    ChatState.messages = parsed;
-                    renderMessages();
+                    mergeMessages(parsed);
                 }
+            }
+            const pending = getPendingChatMessages();
+            if (pending.length > 0) {
+                mergeMessages(pending);
+            }
+            if (ChatState.messages.length > 0) {
+                renderMessages();
             }
         } catch (e) {}
 
         const client = getSupabase();
         if (!client) return;
 
+        // Reintentar sincronización de mensajes que hayan quedado pendientes localmente
+        await flushPendingChatMessages();
+
         try {
-            const { data } = await client
+            const { data, error } = await client
                 .from('notificaciones')
                 .select('*')
                 .eq('task_id', 'internal_chat')
-                .order('timestamp', { ascending: true })
+                .order('timestamp', { ascending: false })
                 .limit(250);
+
+            if (error) {
+                console.warn('Aviso consultando mensajes en Supabase:', error);
+                return;
+            }
 
             if (data && Array.isArray(data)) {
                 const loaded = [];
@@ -397,7 +628,11 @@
     function mergeMessages(newMsgs) {
         const map = new Map();
         ChatState.messages.forEach(m => map.set(m.id, m));
-        newMsgs.forEach(m => map.set(m.id, m));
+        newMsgs.forEach(m => {
+            if (!m || !m.id) return;
+            const prev = map.get(m.id);
+            map.set(m.id, prev ? Object.assign({}, prev, m, { read: !!(prev.read || m.read) }) : m);
+        });
         ChatState.messages = Array.from(map.values()).sort((a, b) => {
             return new Date(a.timestamp || 0) - new Date(b.timestamp || 0);
         });
@@ -413,7 +648,7 @@
     function saveMessagesToLocal() {
         try {
             const toSave = ChatState.messages.slice(-200);
-            localStorage.setItem('sg_chat_messages_history', JSON.stringify(toSave));
+            localStorage.setItem(CHAT_LOCAL_HISTORY_KEY, JSON.stringify(toSave));
         } catch (e) {}
     }
 
@@ -535,9 +770,10 @@
             timestamp: new Date().toISOString()
         };
 
-        // 1. Agregar de inmediato a la UI local
+        // 1. Agregar de inmediato a la UI local y cola de sincronización
         ChatState.messages.push(messageObj);
         saveMessagesToLocal();
+        addPendingChatMessage(messageObj);
         renderMessages();
 
         // 2. Broadcast instantáneo por Supabase Realtime
@@ -553,22 +789,31 @@
             }
         }
 
-        // 3. Persistir permanentemente en base de datos Supabase
+        // 3. Persistir permanentemente en base de datos Supabase (incluyendo user_id NOT NULL)
         const client = getSupabase();
         if (client) {
-            try {
-                client.from('notificaciones').insert([{
-                    id: messageObj.id,
-                    message: JSON.stringify(messageObj),
-                    read: false,
-                    task_id: 'internal_chat'
-                }]).then(res => {
-                    if (res.error) console.warn('Aviso guardando mensaje en Supabase:', res.error);
-                }).catch(e => {
-                    console.warn('Error guardando en Supabase:', e);
-                });
-            } catch (e) {}
+            persistChatRowToSupabase(client, {
+                id: messageObj.id,
+                user_id: String(cur.id || 'all'),
+                message: JSON.stringify(messageObj),
+                read: false,
+                timestamp: messageObj.timestamp,
+                task_id: 'internal_chat'
+            }).then(res => {
+                if (!res || !res.error) {
+                    removePendingChatMessage(messageObj.id);
+                } else {
+                    console.warn('Aviso guardando mensaje en Supabase:', res.error);
+                }
+            }).catch(e => {
+                console.warn('Error guardando en Supabase:', e);
+            });
         }
+
+        // 4. Enviar aviso automático por correo electrónico (en segundo plano para no bloquear el chat)
+        notifyChatMessageByEmail(messageObj, cur, recipientUser, targetGroup).catch(e => {
+            console.warn('Aviso enviando notificación por correo del chat:', e);
+        });
     }
 
     // --- CREAR NUEVO GRUPO DE CHAT ---
@@ -608,19 +853,19 @@
             } catch (e) {}
         }
 
-        // 3. Persistir en Supabase
+        // 3. Persistir en Supabase (incluyendo user_id NOT NULL)
         const client = getSupabase();
         if (client) {
-            try {
-                client.from('notificaciones').insert([{
-                    id: 'GROUP_' + newGroup.id,
-                    message: JSON.stringify(newGroup),
-                    read: false,
-                    task_id: 'internal_chat_groups'
-                }]).then(res => {
-                    if (res.error) console.warn('Aviso guardando grupo en Supabase:', res.error);
-                }).catch(e => console.warn('Error guardando grupo:', e));
-            } catch (e) {}
+            persistChatRowToSupabase(client, {
+                id: 'GROUP_' + newGroup.id,
+                user_id: String(cur.id || 'all'),
+                message: JSON.stringify(newGroup),
+                read: false,
+                timestamp: newGroup.createdAt,
+                task_id: 'internal_chat_groups'
+            }).then(res => {
+                if (res && res.error) console.warn('Aviso guardando grupo en Supabase:', res.error);
+            }).catch(e => console.warn('Error guardando grupo:', e));
         }
 
         if (typeof window.showToast === 'function') {
@@ -1457,6 +1702,12 @@
         refreshPresence: handlePresenceSync,
         init: function() {
             initChatDom();
+            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+                window.addEventListener('online', () => {
+                    flushPendingChatMessages();
+                    loadMessagesFromDb();
+                });
+            }
             resolveCurrentUser();
             if (ChatState.currentUser) {
                 setUser(ChatState.currentUser);

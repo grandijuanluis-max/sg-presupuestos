@@ -539,10 +539,16 @@ window.resolveClienteCompleto = function(pOrNameOrCode, optionalPlanta) {
         if (found) return found;
     }
 
-    // 3. Búsqueda por código de cliente exacto (si no es Cargill o si rawName estaba vacío)
+    // 3. Búsqueda por código de cliente exacto solo cuando no hay nombre explícito,
+    //    o cuando el nombre encontrado coincide (evita que un código residual '2' pise un cliente no-Cargill)
     if (rawCode) {
         const found = db.find(c => String(c.codigo).trim() === rawCode);
-        if (found) return found;
+        if (found) {
+            const foundNameUp = String(found.nombre || '').trim().toUpperCase();
+            if (!rawName || foundNameUp === nameUp || foundNameUp.includes(nameUp) || nameUp.includes(foundNameUp)) {
+                return found;
+            }
+        }
     }
 
     // 4. Si p ya tiene propiedades de cliente completas
@@ -551,6 +557,80 @@ window.resolveClienteCompleto = function(pOrNameOrCode, optionalPlanta) {
     }
 
     return null;
+};
+
+// Resuelve el cliente activo priorizando siempre lo ingresado/seleccionado en el formulario (#req-meca-cliente)
+// sobre posibles residuos de clienteSeleccionado, sin forzar 'CARGILL SACI' si el usuario eligió otro cliente.
+window._resolveActiveClientFromForm = function(optionalPlanta) {
+    const mecaEl = (typeof document !== 'undefined') ? document.getElementById('req-meca-cliente') : null;
+    const reqEl = (typeof document !== 'undefined') ? document.getElementById('req-client') : null;
+    const plantaEl = (typeof document !== 'undefined') ? document.getElementById('req-meca-planta') : null;
+
+    const rawMecaVal = (mecaEl && mecaEl.value) ? String(mecaEl.value).trim() : '';
+    const rawReqVal = (reqEl && reqEl.value) ? String(reqEl.value).trim() : '';
+    const rawCode = (mecaEl && mecaEl.dataset && mecaEl.dataset.codigo) ? String(mecaEl.dataset.codigo).trim() : '';
+    const rawPlanta = String(optionalPlanta || (plantaEl && plantaEl.value) || '').trim();
+
+    const inputName = rawMecaVal || rawReqVal;
+    const selName = (typeof clienteSeleccionado !== 'undefined' && clienteSeleccionado && clienteSeleccionado.nombre)
+        ? String(clienteSeleccionado.nombre).trim()
+        : '';
+
+    const activeName = inputName || selName || 'CARGILL SACI';
+    const isInputCargill = activeName.toUpperCase().includes('CARGILL');
+
+    // Si hay un input visible no vacío y difiere del clienteSeleccionado en memoria, ignorar el código residual
+    const useSelObj = (typeof clienteSeleccionado !== 'undefined' && clienteSeleccionado) &&
+        (!inputName || selName.toUpperCase() === inputName.toUpperCase());
+
+    const lookupObj = useSelObj
+        ? Object.assign({}, clienteSeleccionado, {
+            cliente_nombre: activeName,
+            cliente_id: rawCode || clienteSeleccionado.codigo || '',
+            planta: rawPlanta || clienteSeleccionado.planta || ''
+        })
+        : {
+            cliente_nombre: activeName,
+            cliente_id: isInputCargill ? rawCode : (rawCode && !['2', '3', '4'].includes(rawCode) ? rawCode : ''),
+            planta: rawPlanta
+        };
+
+    let resolved = (typeof window.resolveClienteCompleto === 'function')
+        ? window.resolveClienteCompleto(lookupObj, rawPlanta)
+        : null;
+
+    if (!resolved) {
+        if (isInputCargill) {
+            resolved = {
+                codigo: '2',
+                nombre: activeName,
+                cuit: '30-50679216-5',
+                domicilio: 'YRIGOYEN Y PUNTA QUBRACHO',
+                localidad: 'PUERTO GENERAL SAN MARTIN',
+                telefono: '',
+                email: '',
+                vendedor_id: '',
+                vendedor_nombre: ''
+            };
+        } else {
+            const safeCode = (rawCode && !['2', '3', '4'].includes(rawCode))
+                ? rawCode
+                : (useSelObj && clienteSeleccionado.codigo && !['2', '3', '4'].includes(String(clienteSeleccionado.codigo)) ? String(clienteSeleccionado.codigo) : 'CUSTOM');
+            resolved = {
+                codigo: safeCode,
+                nombre: activeName,
+                cuit: (useSelObj && clienteSeleccionado.cuit !== '30-50679216-5') ? (clienteSeleccionado.cuit || '') : '',
+                domicilio: (useSelObj && !['YRIGOYEN Y PUNTA QUBRACHO', 'SOLIS 822', 'LUIS RAUL MAZA 35'].includes(String(clienteSeleccionado.domicilio || '').toUpperCase())) ? (clienteSeleccionado.domicilio || '') : '',
+                localidad: useSelObj ? (clienteSeleccionado.localidad || '') : '',
+                telefono: useSelObj ? (clienteSeleccionado.telefono || '') : '',
+                email: useSelObj ? (clienteSeleccionado.email || '') : '',
+                vendedor_id: useSelObj ? (clienteSeleccionado.vendedor_id || '') : '',
+                vendedor_nombre: useSelObj ? (clienteSeleccionado.vendedor_nombre || '') : ''
+            };
+        }
+    }
+
+    return resolved;
 };
 
 window.resolveRubroPresupuesto = function(p) {
@@ -603,10 +683,40 @@ function normalizePresupuestosRubro(pedidos) {
         p.importe_neto = p.importe;
 
         const denomVal = (p.meca_denominacion || p.denominacion || p.motivo || '').trim();
-        if (denomVal) {
-            p.meca_denominacion = denomVal;
-            p.denominacion = denomVal;
-        }
+        p.meca_denominacion = denomVal;
+        p.denominacion = denomVal;
+
+        const propVal = (p.meca_propuesta || p.propuesta || '').trim();
+        p.meca_propuesta = propVal;
+        p.propuesta = propVal;
+
+        const ofertaVal = (p.meca_fecha_oferta || p.fecha_oferta || '').trim();
+        p.meca_fecha_oferta = ofertaVal;
+        p.fecha_oferta = ofertaVal;
+
+        const validezVal = (p.meca_validez || p.validez || '').trim();
+        p.meca_validez = validezVal;
+        p.validez = validezVal;
+
+        const inicioVal = (p.meca_fecha_inicio || p.fecha_inicio || '').trim();
+        p.meca_fecha_inicio = inicioVal;
+        p.fecha_inicio = inicioVal;
+
+        const duracionVal = (p.meca_duracion || p.duracion || '').trim();
+        p.meca_duracion = duracionVal;
+        p.duracion = duracionVal;
+
+        const finVal = (p.meca_fecha_fin || p.fecha_fin || '').trim();
+        p.meca_fecha_fin = finVal;
+        p.fecha_fin = finVal;
+
+        const personalVal = (p.meca_personal || p.personal || '').trim();
+        p.meca_personal = personalVal;
+        p.personal = personalVal;
+
+        const exclusionesVal = (p.meca_exclusiones || p.exclusiones || '').trim();
+        p.meca_exclusiones = exclusionesVal;
+        p.exclusiones = exclusionesVal;
 
         const provRaw = String(p.proveedor || p.meca_proveedor || '').trim().toUpperCase();
         if (provRaw.includes('ACOSTA')) {
@@ -965,6 +1075,267 @@ window.preservarYRestaurarFacturacionPedido = function(p, existingP) {
     }
 };
 
+// ====================================================================
+// PERSISTENCIA ANTI-REFRESCO (F5): PENDIENTES DE SYNC + BORRADOR ACTIVO
+// Garantiza que ningún cambio (cliente, ítems, precios U$D/$, paso actual)
+// se pierda al refrescar la página, antes o después de guardar.
+// ====================================================================
+window.getPresupuestoPendingSyncMap = function() {
+    try { return JSON.parse(localStorage.getItem('PRESUPUESTO_PENDING_SYNC_V1') || '{}'); } catch(e) { return {}; }
+};
+
+window.markPresupuestoPendingSync = function(p) {
+    if (!p || !p.id) return;
+    try {
+        const map = window.getPresupuestoPendingSyncMap();
+        map[String(p.id).trim()] = {
+            updatedAt: Date.now(),
+            pedido: JSON.parse(JSON.stringify(p))
+        };
+        localStorage.setItem('PRESUPUESTO_PENDING_SYNC_V1', JSON.stringify(map));
+    } catch(e) {}
+};
+
+window.clearPresupuestoPendingSync = function(pid) {
+    if (!pid) return;
+    try {
+        const map = window.getPresupuestoPendingSyncMap();
+        const k = String(pid).trim();
+        if (map[k]) {
+            delete map[k];
+            localStorage.setItem('PRESUPUESTO_PENDING_SYNC_V1', JSON.stringify(map));
+        }
+    } catch(e) {}
+};
+
+window.getDirtyPriceKeys = function() {
+    try {
+        const raw = JSON.parse(localStorage.getItem('PRESUPUESTO_DIRTY_PRICES_V1') || '{}');
+        const now = Date.now();
+        let mod = false;
+        Object.keys(raw).forEach(k => {
+            if (!raw[k] || (now - raw[k]) > 86400000) {
+                delete raw[k];
+                mod = true;
+            }
+        });
+        if (mod) localStorage.setItem('PRESUPUESTO_DIRTY_PRICES_V1', JSON.stringify(raw));
+        return raw;
+    } catch(e) { return {}; }
+};
+
+window.markDirtyPriceKeys = function(keys) {
+    if (!Array.isArray(keys) || keys.length === 0) return;
+    try {
+        const map = window.getDirtyPriceKeys();
+        const now = Date.now();
+        keys.forEach(k => { if (k) map[String(k)] = now; });
+        localStorage.setItem('PRESUPUESTO_DIRTY_PRICES_V1', JSON.stringify(map));
+    } catch(e) {}
+};
+
+window.clearDirtyPriceKeys = function(keys) {
+    if (!Array.isArray(keys) || keys.length === 0) return;
+    try {
+        const map = window.getDirtyPriceKeys();
+        let mod = false;
+        keys.forEach(k => {
+            if (k && map[String(k)]) {
+                delete map[String(k)];
+                mod = true;
+            }
+        });
+        if (mod) localStorage.setItem('PRESUPUESTO_DIRTY_PRICES_V1', JSON.stringify(map));
+    } catch(e) {}
+};
+
+window.mergeRemotePresupuestosConLocal = function(remoteRows, existingPedidosMap) {
+    const pendingMap = window.getPresupuestoPendingSyncMap();
+    const mergedById = {};
+    const orderList = [];
+
+    (remoteRows || []).forEach(r => {
+        if (!r || !r.id) return;
+        const pid = String(r.id).trim();
+        mergedById[pid] = r;
+        orderList.push(pid);
+    });
+
+    Object.keys(pendingMap).forEach(pid => {
+        const entry = pendingMap[pid];
+        const localP = (entry && entry.pedido) ? entry.pedido : (existingPedidosMap ? existingPedidosMap[pid] : null);
+        if (localP) {
+            mergedById[pid] = JSON.parse(JSON.stringify(localP));
+            if (orderList.indexOf(pid) === -1) {
+                orderList.unshift(pid);
+            }
+            if (typeof window.guardarPresupuestoEnSupabase === 'function' && !window._retryingPendingPids?.[pid]) {
+                window._retryingPendingPids = window._retryingPendingPids || {};
+                window._retryingPendingPids[pid] = true;
+                Promise.resolve(window.guardarPresupuestoEnSupabase(mergedById[pid]))
+                    .finally(() => { if (window._retryingPendingPids) delete window._retryingPendingPids[pid]; });
+            }
+        }
+    });
+
+    const combined = orderList.map(pid => mergedById[pid]).filter(Boolean);
+    const normalized = (typeof normalizePresupuestosRubro === 'function')
+        ? normalizePresupuestosRubro(combined)
+        : combined;
+
+    normalized.forEach(p => {
+        const pid = String(p.id).trim();
+        const isPending = Boolean(pendingMap[pid]);
+        const cachedItems = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(pid) : null;
+        if (isPending && pendingMap[pid].pedido && Array.isArray(pendingMap[pid].pedido.items) && pendingMap[pid].pedido.items.length > 0) {
+            p.items = JSON.parse(JSON.stringify(pendingMap[pid].pedido.items));
+        } else if (cachedItems && Array.isArray(cachedItems) && cachedItems.length > 0) {
+            p.items = cachedItems;
+        } else if ((!Array.isArray(p.items) || p.items.length === 0) && existingPedidosMap && existingPedidosMap[pid] && Array.isArray(existingPedidosMap[pid].items)) {
+            p.items = existingPedidosMap[pid].items;
+        }
+        if (typeof window.preservarYRestaurarFacturacionPedido === 'function') {
+            window.preservarYRestaurarFacturacionPedido(p, existingPedidosMap ? existingPedidosMap[pid] : null);
+        }
+    });
+
+    return normalized;
+};
+
+window._draftSaveTimer = null;
+window._DRAFT_FIELD_IDS = [
+    'req-meca-denominacion', 'req-meca-cliente', 'req-meca-proveedor',
+    'req-meca-fecha-oferta', 'req-meca-validez', 'req-meca-planta',
+    'req-meca-nro-oc', 'req-meca-nro-ot', 'req-meca-fecha-inicio',
+    'req-meca-duracion', 'req-meca-duracion-num', 'req-meca-fecha-fin',
+    'req-meca-propuesta', 'req-meca-personal', 'req-meca-exclusiones',
+    'req-reason', 'req-client', 'req-cotizacion-materiales',
+    'req-meca-cotizacion-materiales', 'req-currency', 'req-tipo-nv-val',
+    'req-tipo-entrega-val', 'req-forma-pago-val'
+];
+
+window.savePresupuestoFormDraft = function(immediate) {
+    const performSave = () => {
+        try {
+            if (typeof document === 'undefined' || !document.getElementById('form-request-ped')) return;
+            const fields = {};
+            window._DRAFT_FIELD_IDS.forEach(id => {
+                const el = document.getElementById(id);
+                if (el) fields[id] = el.value !== undefined ? String(el.value) : '';
+            });
+            const mecaCliEl = document.getElementById('req-meca-cliente');
+            const chkCom = document.getElementById('req-is-comisionista');
+            const chkAuth = document.getElementById('req-requiere-autorizacion');
+            const draft = {
+                updatedAt: Date.now(),
+                reqTipoPresupuesto: (typeof reqTipoPresupuesto !== 'undefined' && reqTipoPresupuesto) ? reqTipoPresupuesto : 'Eléctrico',
+                currentRequestStep: window.currentRequestStep || 1,
+                activeMecaTab: window.activeMecaTab || 0,
+                pedidoEnEdicionId: window.pedidoEnEdicionId || null,
+                pedidoEnReutilizacion: Boolean(window.pedidoEnReutilizacion),
+                clienteSeleccionado: (typeof clienteSeleccionado !== 'undefined' && clienteSeleccionado) ? clienteSeleccionado : null,
+                clienteCodigoDataset: (mecaCliEl && mecaCliEl.dataset && mecaCliEl.dataset.codigo) ? String(mecaCliEl.dataset.codigo) : '',
+                isComisionista: chkCom ? Boolean(chkCom.checked) : false,
+                requiereAutorizacion: chkAuth ? Boolean(chkAuth.checked) : true,
+                fields: fields,
+                pedidoItems: (typeof pedidoItems !== 'undefined' && Array.isArray(pedidoItems)) ? JSON.parse(JSON.stringify(pedidoItems)) : [],
+                explicitCurrency: window._itemExplicitCurrency ? JSON.parse(JSON.stringify(window._itemExplicitCurrency)) : {}
+            };
+            localStorage.setItem('PRESUPUESTO_FORM_DRAFT_V1', JSON.stringify(draft));
+        } catch(e) {}
+    };
+
+    if (immediate) {
+        if (window._draftSaveTimer) {
+            clearTimeout(window._draftSaveTimer);
+            window._draftSaveTimer = null;
+        }
+        performSave();
+    } else {
+        if (window._draftSaveTimer) clearTimeout(window._draftSaveTimer);
+        window._draftSaveTimer = setTimeout(performSave, 120);
+    }
+};
+
+window.loadPresupuestoFormDraft = function() {
+    try {
+        const raw = localStorage.getItem('PRESUPUESTO_FORM_DRAFT_V1');
+        if (!raw) return null;
+        return JSON.parse(raw);
+    } catch(e) { return null; }
+};
+
+window.clearPresupuestoFormDraft = function() {
+    try {
+        if (window._draftSaveTimer) {
+            clearTimeout(window._draftSaveTimer);
+            window._draftSaveTimer = null;
+        }
+        localStorage.removeItem('PRESUPUESTO_FORM_DRAFT_V1');
+    } catch(e) {}
+};
+
+window.restorePresupuestoFormDraft = function() {
+    const draft = window.loadPresupuestoFormDraft();
+    if (!draft) return false;
+    try {
+        if (draft.reqTipoPresupuesto) {
+            reqTipoPresupuesto = draft.reqTipoPresupuesto;
+            try { localStorage.setItem('sg_active_rubro', reqTipoPresupuesto); } catch(e) {}
+        }
+        window.pedidoEnEdicionId = draft.pedidoEnEdicionId || null;
+        window.pedidoEnReutilizacion = Boolean(draft.pedidoEnReutilizacion);
+        if (typeof draft.activeMecaTab === 'number') window.activeMecaTab = draft.activeMecaTab;
+
+        if (draft.explicitCurrency && typeof draft.explicitCurrency === 'object') {
+            window._itemExplicitCurrency = Object.assign({}, window._itemExplicitCurrency || {}, draft.explicitCurrency);
+            try { localStorage.setItem('PRESUPUESTO_ITEM_EXPLICIT_CURRENCY', JSON.stringify(window._itemExplicitCurrency)); } catch(e) {}
+        }
+        if (Array.isArray(draft.pedidoItems)) {
+            pedidoItems = JSON.parse(JSON.stringify(draft.pedidoItems));
+        }
+
+        if (draft.fields && typeof draft.fields === 'object') {
+            Object.keys(draft.fields).forEach(id => {
+                const el = document.getElementById(id);
+                if (el && draft.fields[id] !== undefined) {
+                    el.value = draft.fields[id];
+                }
+            });
+            if (draft.fields['req-meca-validez'] && typeof window.setValidezOfertaValue === 'function') {
+                window.setValidezOfertaValue(draft.fields['req-meca-validez']);
+            }
+            if (draft.fields['req-meca-duracion'] && typeof window.setDuracionEstimadaValue === 'function') {
+                window.setDuracionEstimadaValue(draft.fields['req-meca-duracion']);
+            }
+        }
+
+        const mecaCliEl = document.getElementById('req-meca-cliente');
+        if (mecaCliEl && draft.clienteCodigoDataset) {
+            mecaCliEl.dataset.codigo = draft.clienteCodigoDataset;
+        }
+        if (draft.clienteSeleccionado) {
+            clienteSeleccionado = draft.clienteSeleccionado;
+        } else if (typeof window._resolveActiveClientFromForm === 'function' && mecaCliEl && mecaCliEl.value) {
+            clienteSeleccionado = window._resolveActiveClientFromForm();
+        }
+
+        const chkCom = document.getElementById('req-is-comisionista');
+        if (chkCom && draft.isComisionista !== undefined) chkCom.checked = Boolean(draft.isComisionista);
+        const chkAuth = document.getElementById('req-requiere-autorizacion');
+        if (chkAuth && draft.requiereAutorizacion !== undefined) chkAuth.checked = Boolean(draft.requiereAutorizacion);
+
+        if (typeof updateTipoPresupuestoBadge === 'function') updateTipoPresupuestoBadge();
+        if (typeof actualizarTablaItemsRequerimiento === 'function') actualizarTablaItemsRequerimiento();
+        if (typeof window.goToRequestStep === 'function' && draft.currentRequestStep && draft.currentRequestStep > 1) {
+            window.goToRequestStep(draft.currentRequestStep);
+        }
+        return true;
+    } catch(e) {
+        return false;
+    }
+};
+
 // Mantener la sesión localmente y sincronizada
 let appData = JSON.parse(JSON.stringify(defaultData));
 appData.pedidos = [];
@@ -1211,6 +1582,7 @@ function initSupabaseSync(callback) {
     client.from('tarifario').select('*').limit(5000).then(function(tarRes) {
         if (tarRes.data && tarRes.data.length > 0) {
             const customPrices = getCustomItemPrices();
+            const dirtyPriceKeys = (typeof window.getDirtyPriceKeys === 'function') ? window.getDirtyPriceKeys() : {};
 
             // Map de la base de datos a un diccionario rápido por código
             const dbByCode = {};
@@ -1244,30 +1616,35 @@ function initSupabaseSync(callback) {
                 else if (row.moneda) m = String(row.moneda).trim().toUpperCase();
                 row.moneda = m || 'ARS';
 
-                // Guardar en customPrices para acceso rápido por clave
+                // Guardar en customPrices para acceso rápido por clave sin pisar cambios locales pendientes
                 const isElecRow = String(row.codigo || '').toUpperCase().startsWith('ELE-');
                 if (cPrice > 0 || !isElecRow) {
                     if (m) {
-                        if (p) customPrices[`${row.codigo}_${p}_${m}`] = cPrice;
-                        else customPrices[`${row.codigo}_${m}`] = cPrice;
+                        if (p) {
+                            const kPM = `${row.codigo}_${p}_${m}`;
+                            if (!dirtyPriceKeys[kPM]) customPrices[kPM] = cPrice;
+                        } else {
+                            const kM = `${row.codigo}_${m}`;
+                            if (!dirtyPriceKeys[kM]) customPrices[kM] = cPrice;
+                        }
                     }
-                    // Clave base por planta / código: ARS tiene prioridad como precio base
+                    // Clave base por planta / código: solo escribir para ARS (nunca pisar ARS con USD)
                     if (p) {
-                        if (m === 'ARS' || customPrices[key] === undefined || customPrices[key] === 0) {
+                        if (m !== 'USD' && !dirtyPriceKeys[key] && (m === 'ARS' || customPrices[key] === undefined || customPrices[key] === 0)) {
                             customPrices[key] = cPrice;
                         }
                     } else {
-                        if (m === 'ARS' || customPrices[row.codigo] === undefined || customPrices[row.codigo] === 0) {
+                        if (m !== 'USD' && !dirtyPriceKeys[row.codigo] && (m === 'ARS' || customPrices[row.codigo] === undefined || customPrices[row.codigo] === 0)) {
                             customPrices[row.codigo] = cPrice;
                         }
                         if (isElecRow) {
                             if (m) {
-                                customPrices[`${row.codigo}_APS_${m}`] = cPrice;
-                                customPrices[`${row.codigo}_APG_${m}`] = cPrice;
+                                if (!dirtyPriceKeys[`${row.codigo}_APS_${m}`]) customPrices[`${row.codigo}_APS_${m}`] = cPrice;
+                                if (!dirtyPriceKeys[`${row.codigo}_APG_${m}`]) customPrices[`${row.codigo}_APG_${m}`] = cPrice;
                             }
                             if (m === 'ARS') {
-                                customPrices[`${row.codigo}_APS`] = cPrice;
-                                customPrices[`${row.codigo}_APG`] = cPrice;
+                                if (!dirtyPriceKeys[`${row.codigo}_APS`]) customPrices[`${row.codigo}_APS`] = cPrice;
+                                if (!dirtyPriceKeys[`${row.codigo}_APG`]) customPrices[`${row.codigo}_APG`] = cPrice;
                             }
                         }
                     }
@@ -1307,11 +1684,11 @@ function initSupabaseSync(callback) {
                         if (cpArs !== undefined && parseFloat(cpArs) > 0) pArs = parseFloat(cpArs);
                         if (pArs <= 0 && baseItem.precio > 0) pArs = parseFloat(baseItem.precio);
                         
-                        // Sanear explosión: si usdRow tiene un valor > 500, en realidad fueron pesos guardados erróneamente en columna USD
+                        // Sanear explosión: si usdRow tiene un valor excesivo en ARS guardado erróneamente en columna USD
                         if (usdRow && parseFloat(usdRow.precio) > 0) {
                             const valUsd = parseFloat(usdRow.precio);
                             if (pArs <= 0) {
-                                pArs = (valUsd > 500) ? valUsd : Math.round(valUsd * cotizMat);
+                                pArs = (valUsd > 50000) ? valUsd : Math.round(valUsd * cotizMat);
                             }
                         }
 
@@ -1320,11 +1697,12 @@ function initSupabaseSync(callback) {
                             pArs = Math.round(pArs / cotizMat);
                         }
 
-                        // Precio USD: si pUsd es > 500, convertirlo desde pArs real
+                        // Precio USD: respetar cualquier importe válido en USD (incluyendo > 500 como 1017); solo recalcular si falta o es ARS contaminado
                         let pUsd = usdRow ? (parseFloat(usdRow.precio) || 0) : 0;
                         const cpUsd = customPrices[`${baseItem.codigo}_USD`];
-                        if (cpUsd !== undefined && parseFloat(cpUsd) > 0) pUsd = parseFloat(cpUsd);
-                        if (pUsd > 500 || pUsd <= 0) {
+                        const hasExplicitUsdCustom = (cpUsd !== undefined && parseFloat(cpUsd) > 0);
+                        if (hasExplicitUsdCustom) pUsd = parseFloat(cpUsd);
+                        if (pUsd <= 0 || (!hasExplicitUsdCustom && pUsd > 50000)) {
                             pUsd = pArs > 0 ? (Math.round((pArs / cotizMat) * 100) / 100) : 0;
                         }
 
@@ -2341,9 +2719,13 @@ function initSupabaseSync(callback) {
 
                 const hasValidRealItems = (arr) => Array.isArray(arr) && arr.some(x => x && x.codigo !== '-' && x.cantidad !== '-' && (x.detalle || x.descripcion));
 
+                const pendingSyncMap = (typeof window.getPresupuestoPendingSyncMap === 'function') ? window.getPresupuestoPendingSyncMap() : {};
                 let changed = false;
                 appData.pedidos.forEach(function(p) {
                     const pid = String(p.id).trim();
+                    if (pendingSyncMap[pid] && Array.isArray(p.items) && p.items.length > 0) {
+                        return;
+                    }
                     const pCotiz = (p && (p.cotizacion_materiales || p.cotizacion))
                         ? parseFloat(p.cotizacion_materiales || p.cotizacion)
                         : ((window.getCotizacionMateriales ? window.getCotizacionMateriales(p) : 1450) || 1450);
@@ -2367,19 +2749,25 @@ function initSupabaseSync(callback) {
                             if (isItemUsd) {
                                 item.moneda = 'USD';
                                 item.is_material = true;
-                                if (ref && ref.precio_usd) item.precio_usd = parseFloat(ref.precio_usd);
-                                else if (!item.precio_usd) item.precio_usd = parseFloat(item.precio || item.precio_unitario || 0);
-                                if (ref && ref.subtotal_usd) item.subtotal_usd = parseFloat(ref.subtotal_usd);
-                                else if (!item.subtotal_usd) item.subtotal_usd = (item.cantidad || 1) * (item.precio_usd || item.precio || 0);
+                                const freshPuUSD = (item.precio_unitario !== undefined && item.precio_unitario !== null && !isNaN(parseFloat(item.precio_unitario)))
+                                    ? parseFloat(item.precio_unitario)
+                                    : (parseFloat(item.precio_usd || item.precio || 0) || 0);
+                                item.precio_usd = freshPuUSD > 0 ? freshPuUSD : (ref && ref.precio_usd ? parseFloat(ref.precio_usd) : freshPuUSD);
+                                item.precio = item.precio_usd;
+                                item.precio_unitario = item.precio_usd;
+                                item.subtotal_usd = (parseFloat(item.cantidad) || 1) * (item.precio_usd || 0);
                                 item.precio_ars = (item.precio_usd || 0) * pCotiz;
                                 item.subtotal = (item.subtotal_usd || 0) * pCotiz;
                                 item.cotizacion_aplicada = pCotiz;
                             } else {
                                 item.moneda = 'ARS';
-                                item.precio = (ref && ref.precio_ars) ? parseFloat(ref.precio_ars) : (parseFloat(item.precio || item.precio_unitario || 0));
+                                const freshPu = (item.precio_unitario !== undefined && item.precio_unitario !== null && !isNaN(parseFloat(item.precio_unitario)))
+                                    ? parseFloat(item.precio_unitario)
+                                    : (parseFloat(item.precio || 0) || 0);
+                                item.precio = freshPu > 0 ? freshPu : (ref && (ref.precio_ars || ref.precio || ref.precio_unitario) ? parseFloat(ref.precio_ars || ref.precio || ref.precio_unitario) : freshPu);
                                 item.precio_unitario = item.precio;
                                 item.precio_ars = item.precio;
-                                item.subtotal = (item.cantidad || 1) * item.precio;
+                                item.subtotal = (parseFloat(item.cantidad) || 1) * item.precio;
                                 item.precio_usd = null;
                                 item.subtotal_usd = null;
                             }
@@ -2480,14 +2868,55 @@ function initSupabaseSync(callback) {
                         p.items = existingPedidosMap[pid].items;
                     }
                     if (existingPedidosMap[pid]) {
-                        if (!p.estado && existingPedidosMap[pid].estado) {
-                            p.estado = existingPedidosMap[pid].estado;
+                        const oldP = existingPedidosMap[pid];
+                        if (!p.estado && oldP.estado) {
+                            p.estado = oldP.estado;
                         }
-                        if (!p.nro_oc && (existingPedidosMap[pid].nro_oc || existingPedidosMap[pid].meca_nro_oc)) {
-                            p.nro_oc = existingPedidosMap[pid].nro_oc || existingPedidosMap[pid].meca_nro_oc;
+                        if (!p.nro_oc && (oldP.nro_oc || oldP.meca_nro_oc)) {
+                            p.nro_oc = oldP.nro_oc || oldP.meca_nro_oc;
                             p.meca_nro_oc = p.nro_oc;
                         }
-                        const oldCotiz = existingPedidosMap[pid].cotizacion_materiales || existingPedidosMap[pid].cotizacion;
+                        if (!p.nro_ot && (oldP.nro_ot || oldP.meca_nro_ot)) {
+                            p.nro_ot = oldP.nro_ot || oldP.meca_nro_ot;
+                            p.meca_nro_ot = p.nro_ot;
+                        }
+                        if (!p.propuesta && (oldP.propuesta || oldP.meca_propuesta)) {
+                            p.propuesta = oldP.propuesta || oldP.meca_propuesta;
+                            p.meca_propuesta = p.propuesta;
+                        }
+                        if (!p.denominacion && (oldP.denominacion || oldP.meca_denominacion)) {
+                            p.denominacion = oldP.denominacion || oldP.meca_denominacion;
+                            p.meca_denominacion = p.denominacion;
+                        }
+                        if (!p.fecha_oferta && (oldP.fecha_oferta || oldP.meca_fecha_oferta)) {
+                            p.fecha_oferta = oldP.fecha_oferta || oldP.meca_fecha_oferta;
+                            p.meca_fecha_oferta = p.fecha_oferta;
+                        }
+                        if (!p.validez && (oldP.validez || oldP.meca_validez)) {
+                            p.validez = oldP.validez || oldP.meca_validez;
+                            p.meca_validez = p.validez;
+                        }
+                        if (!p.fecha_inicio && (oldP.fecha_inicio || oldP.meca_fecha_inicio)) {
+                            p.fecha_inicio = oldP.fecha_inicio || oldP.meca_fecha_inicio;
+                            p.meca_fecha_inicio = p.fecha_inicio;
+                        }
+                        if (!p.duracion && (oldP.duracion || oldP.meca_duracion)) {
+                            p.duracion = oldP.duracion || oldP.meca_duracion;
+                            p.meca_duracion = p.duracion;
+                        }
+                        if (!p.fecha_fin && (oldP.fecha_fin || oldP.meca_fecha_fin)) {
+                            p.fecha_fin = oldP.fecha_fin || oldP.meca_fecha_fin;
+                            p.meca_fecha_fin = p.fecha_fin;
+                        }
+                        if (!p.personal && (oldP.personal || oldP.meca_personal)) {
+                            p.personal = oldP.personal || oldP.meca_personal;
+                            p.meca_personal = p.personal;
+                        }
+                        if (!p.exclusiones && (oldP.exclusiones || oldP.meca_exclusiones)) {
+                            p.exclusiones = oldP.exclusiones || oldP.meca_exclusiones;
+                            p.meca_exclusiones = p.exclusiones;
+                        }
+                        const oldCotiz = oldP.cotizacion_materiales || oldP.cotizacion;
                         if (oldCotiz && parseFloat(oldCotiz) > 0) {
                             if (!p.cotizacion_materiales) p.cotizacion_materiales = parseFloat(oldCotiz);
                             if (!p.cotizacion) p.cotizacion = parseFloat(oldCotiz);
@@ -2506,15 +2935,16 @@ function initSupabaseSync(callback) {
                 });
 
                 const remoteIds = new Set((pRes.data || []).map(p => String(p.id).trim()));
+                const pendingMap = (typeof window.getPresupuestoPendingSyncMap === 'function') ? window.getPresupuestoPendingSyncMap() : {};
 
-                // Limpiar de cachés locales los presupuestos que hayan sido eliminados en Supabase
+                // Limpiar de cachés locales los presupuestos que hayan sido eliminados en Supabase (excepto pendientes locales)
                 try {
                     const rawItemsCache = localStorage.getItem('PRESUPUESTOS_ITEMS_CACHE_V4');
                     if (rawItemsCache) {
                         const iCache = JSON.parse(rawItemsCache);
                         let mod = false;
                         Object.keys(iCache).forEach(k => {
-                            if (!remoteIds.has(String(k).trim())) {
+                            if (!remoteIds.has(String(k).trim()) && !pendingMap[String(k).trim()]) {
                                 delete iCache[k];
                                 mod = true;
                             }
@@ -2528,7 +2958,7 @@ function initSupabaseSync(callback) {
                         const fCache = JSON.parse(rawFactCache);
                         let mod = false;
                         Object.keys(fCache).forEach(k => {
-                            if (!remoteIds.has(String(k).trim())) {
+                            if (!remoteIds.has(String(k).trim()) && !pendingMap[String(k).trim()]) {
                                 delete fCache[k];
                                 mod = true;
                             }
@@ -2537,19 +2967,9 @@ function initSupabaseSync(callback) {
                     }
                 } catch(e) {}
 
-                appData.pedidos = normalizePresupuestosRubro(pRes.data || []);
-                appData.pedidos.forEach(p => {
-                    const pid = String(p.id).trim();
-                    const cachedItems = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(pid) : null;
-                    if (cachedItems && Array.isArray(cachedItems) && cachedItems.length > 0) {
-                        p.items = cachedItems;
-                    } else if ((!Array.isArray(p.items) || p.items.length === 0) && existingPedidosMap[pid] && Array.isArray(existingPedidosMap[pid].items)) {
-                        p.items = existingPedidosMap[pid].items;
-                    }
-                    if (typeof window.preservarYRestaurarFacturacionPedido === 'function') {
-                        window.preservarYRestaurarFacturacionPedido(p, existingPedidosMap[pid]);
-                    }
-                });
+                appData.pedidos = (typeof window.mergeRemotePresupuestosConLocal === 'function')
+                    ? window.mergeRemotePresupuestosConLocal(pRes.data || [], existingPedidosMap)
+                    : normalizePresupuestosRubro(pRes.data || []);
 
 
                 console.log("✅ " + appData.pedidos.length + " presupuestos consolidados directamente desde Supabase.");
@@ -2722,10 +3142,10 @@ function initSupabaseSync(callback) {
                                 }
                             }
                             if (data.custom_prices && typeof data.custom_prices === 'object') {
-                                appData.customPrices = Object.assign({}, appData.customPrices || {}, data.custom_prices);
                                 try {
                                     const localPrices = getCustomItemPrices();
-                                    const merged = Object.assign({}, localPrices, data.custom_prices);
+                                    const merged = Object.assign({}, data.custom_prices, localPrices);
+                                    appData.customPrices = Object.assign({}, appData.customPrices || {}, merged);
                                     localStorage.setItem('PRESUPUESTO_CUSTOM_PRICES', JSON.stringify(merged));
                                     if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') applyCustomPricesToCatalog(PRESUPUESTO_ELECTRICO_STOCK);
                                     if (typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined') applyCustomPricesToCatalog(PRESUPUESTO_MECANICO_STOCK);
@@ -2900,12 +3320,15 @@ function initSupabaseSync(callback) {
                             else if (rowId.endsWith('_ARS')) m = 'ARS';
                             else if (item.moneda) m = String(item.moneda).trim().toUpperCase();
 
+                            const dirtyPriceKeys = (typeof window.getDirtyPriceKeys === 'function') ? window.getDirtyPriceKeys() : {};
                             if (m) {
-                                if (p) customPrices[`${item.codigo}_${p}_${m}`] = nPrice;
-                                customPrices[`${item.codigo}_${m}`] = nPrice;
+                                if (p && !dirtyPriceKeys[`${item.codigo}_${p}_${m}`]) customPrices[`${item.codigo}_${p}_${m}`] = nPrice;
+                                if (!dirtyPriceKeys[`${item.codigo}_${m}`]) customPrices[`${item.codigo}_${m}`] = nPrice;
                             }
-                            customPrices[key] = nPrice;
-                            if (!item.planta) customPrices[item.codigo] = nPrice;
+                            if (m !== 'USD') {
+                                if (!dirtyPriceKeys[key]) customPrices[key] = nPrice;
+                                if (!item.planta && !dirtyPriceKeys[item.codigo]) customPrices[item.codigo] = nPrice;
+                            }
                             try { localStorage.setItem('PRESUPUESTO_CUSTOM_PRICES', JSON.stringify(customPrices)); } catch(e) {}
 
                             const isElecCode = String(item.codigo || '').toUpperCase().startsWith('ELE-');
@@ -3133,8 +3556,23 @@ window.buildPresupuestoSupabaseRow = function(p) {
     const clientResolved = (typeof window.resolveClienteCompleto === 'function')
         ? window.resolveClienteCompleto(p)
         : null;
-    const finalCliId = clientResolved ? clientResolved.codigo : (p.cliente_id || '2');
-    const finalCliNom = clientResolved ? clientResolved.nombre : (p.cliente_nombre || 'CARGILL SACI');
+    const rawCliNom = String(p.cliente_nombre || '').trim();
+    const finalCliId = clientResolved ? clientResolved.codigo : (p.cliente_id || (rawCliNom && !rawCliNom.toUpperCase().includes('CARGILL') ? 'CUSTOM' : '2'));
+    const finalCliNom = clientResolved ? clientResolved.nombre : (rawCliNom || 'CARGILL SACI');
+
+    const denominacionVal = String(p.meca_denominacion || p.denominacion || p.motivo || '').trim();
+    const propuestaVal = String(p.meca_propuesta || p.propuesta || '').trim();
+    const ofertaVal = String(p.meca_fecha_oferta || p.fecha_oferta || '').trim();
+    const validezVal = String(p.meca_validez || p.validez || '').trim();
+    const inicioVal = String(p.meca_fecha_inicio || p.fecha_inicio || '').trim();
+    const duracionVal = String(p.meca_duracion || p.duracion || '').trim();
+    const finVal = String(p.meca_fecha_fin || p.fecha_fin || '').trim();
+    const personalVal = String(p.meca_personal || p.personal || '').trim();
+    const exclusionesVal = String(p.meca_exclusiones || p.exclusiones || '').trim();
+    const plantaVal = String(p.meca_planta || p.planta || 'VGG').trim().toUpperCase();
+    const provVal = String(p.meca_proveedor || p.proveedor || 'SG MONTAJES SRL').trim();
+    const nroOcVal = String(p.meca_nro_oc || p.nro_oc || '').trim();
+    const nroOtVal = String(p.meca_nro_ot || p.nro_ot || '').trim();
 
     return {
         id: String(p.id).trim(),
@@ -3144,24 +3582,24 @@ window.buildPresupuestoSupabaseRow = function(p) {
         cliente_nombre: String(finalCliNom).trim(),
         importe_neto: amt,
         estado: p.estado || 'Enviado sin OC',
-        nro_oc: String(p.nro_oc || p.meca_nro_oc || '').trim(),
+        nro_oc: nroOcVal,
         motivo_rechazo: p.motivo_rechazo || '',
         operador: p.operador || 'admin',
         avance_porcentaje_acumulado: parseFloat(p.avance_porcentaje_acumulado) || 0,
         facturado_porcentaje: (p.facturado_porcentaje !== undefined && p.facturado_porcentaje !== null && !isNaN(parseFloat(p.facturado_porcentaje))) ? parseFloat(p.facturado_porcentaje) : 0,
         monto_facturado: (p.monto_facturado !== undefined && p.monto_facturado !== null && !isNaN(parseFloat(p.monto_facturado))) ? parseFloat(p.monto_facturado) : 0,
-        nro_ot: String(p.nro_ot || p.meca_nro_ot || '').trim(),
-        denominacion: String(p.meca_denominacion || p.denominacion || p.motivo || '').trim(),
-        planta: String(p.planta || p.meca_planta || 'VGG').trim().toUpperCase(),
-        proveedor: String(p.proveedor || p.meca_proveedor || 'SG MONTAJES SRL').trim(),
-        fecha_oferta: p.fecha_oferta || p.meca_fecha_oferta || '',
-        validez: p.validez || p.meca_validez || '',
-        fecha_inicio: p.fecha_inicio || p.meca_fecha_inicio || '',
-        duracion: p.duracion || p.meca_duracion || '',
-        fecha_fin: p.fecha_fin || p.meca_fecha_fin || '',
-        propuesta: p.propuesta || p.meca_propuesta || '',
-        personal: p.personal || p.meca_personal || '',
-        exclusiones: p.exclusiones || p.meca_exclusiones || ''
+        nro_ot: nroOtVal,
+        denominacion: denominacionVal,
+        planta: plantaVal,
+        proveedor: provVal,
+        fecha_oferta: ofertaVal,
+        validez: validezVal,
+        fecha_inicio: inicioVal,
+        duracion: duracionVal,
+        fecha_fin: finVal,
+        propuesta: propuestaVal,
+        personal: personalVal,
+        exclusiones: exclusionesVal
     };
 };
 
@@ -3468,6 +3906,10 @@ window.guardarPresupuestoEnSupabase = async function(p) {
         }
     }
 
+    if (uploadedSuccessfully && typeof window.clearPresupuestoPendingSync === 'function') {
+        window.clearPresupuestoPendingSync(p.id);
+    }
+
     return { success: uploadedSuccessfully };
 };
 
@@ -3582,20 +4024,9 @@ window.forzarSincronizacionSupabase = async function() {
                 }
             });
 
-            const remoteIds = new Set(allRemote.map(p => String(p.id).trim()));
-            appData.pedidos = normalizePresupuestosRubro(allRemote || []);
-            appData.pedidos.forEach(p => {
-                const pid = String(p.id).trim();
-                const cachedItems = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(pid) : null;
-                if (cachedItems && Array.isArray(cachedItems) && cachedItems.length > 0) {
-                    p.items = cachedItems;
-                } else if ((!Array.isArray(p.items) || p.items.length === 0) && existingItemsMap[pid]) {
-                    p.items = existingItemsMap[pid];
-                }
-                if (typeof window.preservarYRestaurarFacturacionPedido === 'function') {
-                    window.preservarYRestaurarFacturacionPedido(p, existingPedidosMap[pid]);
-                }
-            });
+            appData.pedidos = (typeof window.mergeRemotePresupuestosConLocal === 'function')
+                ? window.mergeRemotePresupuestosConLocal(allRemote || [], existingPedidosMap)
+                : normalizePresupuestosRubro(allRemote || []);
 
             try { localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appData)); } catch(e) {}
             if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
@@ -4182,6 +4613,9 @@ function buildSidebar() {
 
     const items = getMenuItemsForUser(user);
     let clickedItem = false;
+    let savedMenuId = null;
+    try { savedMenuId = localStorage.getItem('sg_active_menu_id'); } catch(e) {}
+    const hasSavedMenu = Boolean(savedMenuId && items.some(it => it.id === savedMenuId));
 
     items.forEach((item, index) => {
         const a = document.createElement('a');
@@ -4193,11 +4627,15 @@ function buildSidebar() {
             document.querySelectorAll('.menu-item').forEach(el => el.classList.remove('active'));
             a.classList.add('active');
             window._sidebarActiveMenuId = item.id;
-            if (item.id === 'menu-ingresar') {
+            try { localStorage.setItem('sg_active_menu_id', item.id); } catch(errLs) {}
+            if (item.id === 'menu-ingresar' && !window._restoringDraftOnLoad) {
                 window.pedidoEnEdicionId = null;
                 window.pedidoEnReutilizacion = false;
                 pedidoItems = [];
                 productoSeleccionado = null;
+                if (typeof window.clearPresupuestoFormDraft === 'function') {
+                    window.clearPresupuestoFormDraft();
+                }
             }
             renderContent(item.tpl);
             if (item.action) item.action();
@@ -4208,10 +4646,14 @@ function buildSidebar() {
         };
         sidebar.appendChild(a);
 
-        // Solo auto-click en el primer build (login). En rebuilds por Realtime,
-        // restaurar el ítem que estaba activo sin llamar action() para no resetear la vista.
-        if (isFirstBuild && index === 0 && !clickedItem) {
+        // En el primer build (login o refresco F5), restaurar la última pestaña activa y borrador si corresponde
+        const shouldRestoreHere = isFirstBuild && (hasSavedMenu ? (item.id === savedMenuId) : (index === 0));
+        if (shouldRestoreHere && !clickedItem) {
+            if (item.id === 'menu-ingresar' && typeof window.loadPresupuestoFormDraft === 'function' && window.loadPresupuestoFormDraft()) {
+                window._restoringDraftOnLoad = true;
+            }
             a.click();
+            window._restoringDraftOnLoad = false;
             clickedItem = true;
         } else if (!isFirstBuild && prevActiveId && item.id === prevActiveId) {
             // Restaurar solo el estilo activo, sin re-ejecutar la acción
@@ -5100,8 +5542,8 @@ window.getItemPriceFor = function(codigo, planta, moneda) {
             candidateUsd = parseFloat(customPrices[`${codigo}_USD`]);
         }
         if (candidateUsd !== undefined && !isNaN(candidateUsd) && candidateUsd > 0) {
-            // Protección: si el precio guardado en USD es excesivamente alto (> 5000) para un ítem, probablemente fue guardado en pesos
-            if (candidateUsd > 5000) {
+            // Solo convertir si es un residuo exorbitante en ARS (> 50000), permitiendo precios USD reales como 1017, 6000, etc.
+            if (candidateUsd > 50000) {
                 return Math.round((candidateUsd / cotizMat) * 100) / 100;
             }
             return candidateUsd;
@@ -5222,11 +5664,6 @@ window.saveItemPriceFor = function(codigo, planta, moneda, price, originalSubrub
     let p = isElec ? '' : (planta || '').trim().toUpperCase();
     let m = (moneda || 'ARS').trim().toUpperCase();
 
-    // Protección anti-inflación: en Eléctrico si se ingresa un importe > 500, corresponde a PESOS (ARS)
-    if (isElec && m === 'USD' && numPrice > 500) {
-        m = 'ARS';
-    }
-
     if (p && p !== 'APS' && p !== 'APG' && window.appData && window.appData.plantasRules && window.appData.plantasRules[p]) {
         p = window.appData.plantasRules[p].trim().toUpperCase();
     }
@@ -5234,21 +5671,35 @@ window.saveItemPriceFor = function(codigo, planta, moneda, price, originalSubrub
 
     const customPrices = (typeof getCustomItemPrices === 'function') ? getCustomItemPrices() : {};
 
-    // 1. Guardar con clave específica en diccionario local
+    // 1. Guardar con clave específica en diccionario local y marcarla como pendiente de sync anti-F5
+    const touchedPriceKeys = [];
     if (p) {
         customPrices[`${codigo}_${p}_${m}`] = numPrice;
-        if (m === 'ARS') customPrices[`${codigo}_${p}`] = numPrice;
+        touchedPriceKeys.push(`${codigo}_${p}_${m}`);
+        if (m === 'ARS') {
+            customPrices[`${codigo}_${p}`] = numPrice;
+            touchedPriceKeys.push(`${codigo}_${p}`);
+        }
     } else {
         customPrices[`${codigo}_${m}`] = numPrice;
-        if (m === 'ARS') customPrices[codigo] = numPrice;
+        touchedPriceKeys.push(`${codigo}_${m}`);
+        if (m === 'ARS') {
+            customPrices[codigo] = numPrice;
+            touchedPriceKeys.push(codigo);
+        }
         if (isElec) {
             customPrices[`${codigo}_APS_${m}`] = numPrice;
             customPrices[`${codigo}_APG_${m}`] = numPrice;
+            touchedPriceKeys.push(`${codigo}_APS_${m}`, `${codigo}_APG_${m}`);
             if (m === 'ARS') {
                 customPrices[`${codigo}_APS`] = numPrice;
                 customPrices[`${codigo}_APG`] = numPrice;
+                touchedPriceKeys.push(`${codigo}_APS`, `${codigo}_APG`);
             }
         }
+    }
+    if (typeof window.markDirtyPriceKeys === 'function') {
+        window.markDirtyPriceKeys(touchedPriceKeys);
     }
 
     if (typeof appData !== 'undefined' && appData) {
@@ -5277,6 +5728,7 @@ window.saveItemPriceFor = function(codigo, planta, moneda, price, originalSubrub
         }
     } catch(e) {}
 
+    const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1;
     // Sincronizar en DB arrays en memoria SOLAMENTE para la planta específica (o genérica si no hay planta / es eléctrico)
     const syncCatalogs = [
         window.presupuestoMecanicoDB,
@@ -5324,7 +5776,6 @@ window.saveItemPriceFor = function(codigo, planta, moneda, price, originalSubrub
 
     // Sincronizar en pedidoItems si ya está en el pedido
     if (typeof pedidoItems !== 'undefined' && Array.isArray(pedidoItems)) {
-        const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1;
         pedidoItems.forEach(pi => {
             if (pi && pi.codigo === codigo) {
                 pi.precio = numPrice;
@@ -5425,8 +5876,14 @@ window.saveItemPriceFor = function(codigo, planta, moneda, price, originalSubrub
                 });
             }
             client.from('tarifario').upsert(upsertRows, { onConflict: 'id' }).then(function(res) {
-                if (res && res.error) console.warn("Aviso guardando en tarifario Supabase:", res.error);
-                else console.log(`☁️ Supabase: Tarifario actualizado para ${codigo} (${p || 'GEN'}) en ${m}: ${numPrice}`);
+                if (res && res.error) {
+                    console.warn("Aviso guardando en tarifario Supabase:", res.error);
+                } else {
+                    if (typeof window.clearDirtyPriceKeys === 'function') {
+                        window.clearDirtyPriceKeys(touchedPriceKeys);
+                    }
+                    console.log(`☁️ Supabase: Tarifario actualizado para ${codigo} (${p || 'GEN'}) en ${m}: ${numPrice}`);
+                }
             }).catch(function() {});
         }
     } catch(eDb) {}
@@ -6892,6 +7349,9 @@ window.seleccionarTipoPresupuesto = function(tipo) {
     // Cerrar modal de inmediato y actualizar indicadores visuales
     closeModal();
     updateTipoPresupuestoBadge();
+    if (typeof window.savePresupuestoFormDraft === 'function') {
+        window.savePresupuestoFormDraft(true);
+    }
 
     // Actualizar de forma inmediata e instantánea cualquier tabla de listados activa
     if (typeof renderAssignmentsTable === 'function') {
@@ -7031,7 +7491,7 @@ function updateTipoPresupuestoBadge() {
     if (lblProv) lblProv.innerHTML = 'ii. <u>Nombre del Proveedor:</u>';
     if (lblFecha) lblFecha.innerHTML = 'iii. <u>Fecha de Oferta:</u>';
     if (lblVal) lblVal.innerHTML = 'iv. <u>Validez de la Oferta:</u>';
-    if (lblPlanta) lblPlanta.innerHTML = 'v. <u>Planta de Cargill:</u>';
+    if (lblPlanta) lblPlanta.innerHTML = 'v. <u>Planta / Sector:</u>';
     if (lblInicio) lblInicio.innerHTML = 'vi. <u>Fecha estimada de Inicio:</u>';
     if (lblDuracion) lblDuracion.innerHTML = 'vii. <u>Duración estimada:</u>';
     if (lblFin) lblFin.innerHTML = 'viii. <u>Plazo Máximo de Finalización:</u>';
@@ -7054,8 +7514,19 @@ function updateTipoPresupuestoBadge() {
         if (valDuracion && (valDuracion.value === 'OT-' || valDuracion.value === '25-30días')) window.setDuracionEstimadaValue('');
     }
 
-    // Auto-populate hidden required standard values for both
-    if (typeof clientesDB !== 'undefined' && clientesDB.length > 0) {
+    // Auto-populate only when no client is currently selected or typed in the form
+    const mecaCliInput = document.getElementById('req-meca-cliente');
+    const mecaCliVal = (mecaCliInput && mecaCliInput.value) ? String(mecaCliInput.value).trim() : '';
+    const hasSelectedClient = (typeof clienteSeleccionado !== 'undefined' && clienteSeleccionado && clienteSeleccionado.nombre);
+    if (mecaCliVal && (!hasSelectedClient || String(clienteSeleccionado.nombre).trim().toUpperCase() !== mecaCliVal.toUpperCase())) {
+        if (typeof window._resolveActiveClientFromForm === 'function') {
+            clienteSeleccionado = window._resolveActiveClientFromForm();
+        }
+        const reqClientInput = document.getElementById('req-client');
+        if (reqClientInput && clienteSeleccionado && clienteSeleccionado.nombre) {
+            reqClientInput.value = clienteSeleccionado.nombre;
+        }
+    } else if (!hasSelectedClient && !mecaCliVal && typeof clientesDB !== 'undefined' && clientesDB.length > 0) {
         const cargill = clientesDB.find(c => c.nombre.includes('CARGILL')) || clientesDB[0];
         clienteSeleccionado = cargill;
         const reqClientInput = document.getElementById('req-client');
@@ -7080,6 +7551,7 @@ function updateTipoPresupuestoBadge() {
 // 1. INGRESO DE PEDIDOS
 function initRequestView() {
     viewMode = 'Ingreso';
+    try { localStorage.setItem('sg_active_menu_id', 'menu-ingresar'); } catch(e) {}
     const curUser = getCurrentUser();
     if (!reqTipoPresupuesto && curUser && curUser.rubro_defecto) {
         reqTipoPresupuesto = curUser.rubro_defecto;
@@ -7087,6 +7559,23 @@ function initRequestView() {
         reqTipoPresupuesto = 'Eléctrico';
     }
     updateTipoPresupuestoBadge();
+
+    const formReqDraftEl = document.getElementById('form-request-ped');
+    if (formReqDraftEl && (!formReqDraftEl.dataset || !formReqDraftEl.dataset.draftBound)) {
+        if (formReqDraftEl.dataset) formReqDraftEl.dataset.draftBound = '1';
+        const onDraftFieldEvent = function() {
+            if (typeof window.savePresupuestoFormDraft === 'function') {
+                window.savePresupuestoFormDraft(false);
+            }
+        };
+        formReqDraftEl.addEventListener('input', onDraftFieldEvent);
+        formReqDraftEl.addEventListener('change', onDraftFieldEvent);
+    }
+
+    if (window._restoringDraftOnLoad && typeof window.restorePresupuestoFormDraft === 'function') {
+        window._restoringDraftOnLoad = false;
+        window.restorePresupuestoFormDraft();
+    }
 
     const reqClientInput = document.getElementById('req-client');
     const dropdown = document.getElementById('req-client-dropdown');
@@ -8416,6 +8905,9 @@ window.goToRequestStep = function(step) {
     if (typeof window.registrarNavegacion === 'function') {
         window.registrarNavegacion({ type: 'step', step: step, label: `Paso ${step}` });
     }
+    if (typeof window.savePresupuestoFormDraft === 'function') {
+        window.savePresupuestoFormDraft(true);
+    }
 };
 
 // Funciones para gestionar la ventana modal de Datos Adicionales (Estilo PRESEA)
@@ -8874,7 +9366,7 @@ window.abrirRobotStock = function() {
     setTimeout(() => { if (searchInput) searchInput.focus(); }, 150);
 };
 
-let clienteSeleccionado = null;
+var clienteSeleccionado = null;
 
 function seleccionarCliente(cliente) {
     if (!cliente) return;
@@ -8968,6 +9460,10 @@ function seleccionarCliente(cliente) {
 
     const clientDropdown = document.getElementById('req-client-dropdown');
     if (clientDropdown) clientDropdown.style.display = 'none';
+
+    if (typeof window.savePresupuestoFormDraft === 'function') {
+        window.savePresupuestoFormDraft(true);
+    }
 
     // Pasar automáticamente al siguiente campo (Proveedor) en Paso 1
     setTimeout(() => {
@@ -9253,7 +9749,7 @@ window.abrirRobotF6 = function() {
 
 window.pedidoEnEdicionId = null;
 
-window.crearPresupuestoBasadoEnActual = function(id) {
+window.crearPresupuestoBasadoEnActual = async function(id) {
     const p = (id && typeof id === 'string') ? appData.pedidos.find(x => x.id === id) : pedidoActivo;
     if (!p) {
         showToast('No se encontró el presupuesto de origen', 'error');
@@ -9264,6 +9760,25 @@ window.crearPresupuestoBasadoEnActual = function(id) {
     window.pedidoEnEdicionId = null; // Para que sea un presupuesto NUEVO
     window.pedidoEnReutilizacion = true;
     reqTipoPresupuesto = p.tipo_presupuesto || 'Eléctrico';
+
+    // Obtener los ítems reales completos de origen (memoria, caché o Supabase)
+    let sourceItems = [];
+    if (Array.isArray(p.items) && p.items.length > 0) {
+        sourceItems = p.items;
+    }
+    const cachedItems = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(p.id) : null;
+    if (Array.isArray(cachedItems) && cachedItems.length > sourceItems.length) {
+        sourceItems = cachedItems;
+    }
+    if (window._presupuestoItemsByPid && Array.isArray(window._presupuestoItemsByPid[p.id]) && window._presupuestoItemsByPid[p.id].length > sourceItems.length) {
+        sourceItems = window._presupuestoItemsByPid[p.id];
+    }
+    if ((sourceItems.length <= 1) && typeof window.fetchPresupuestoItemsDirect === 'function') {
+        try {
+            const direct = await window.fetchPresupuestoItemsDirect(p.id);
+            if (Array.isArray(direct) && direct.length > 0) sourceItems = direct;
+        } catch(e) {}
+    }
 
     // Cambiar navegación a Gestión de Presupuestos en el sidebar
     document.querySelectorAll('.menu-item').forEach(el => el.classList.remove('active'));
@@ -9283,9 +9798,27 @@ window.crearPresupuestoBasadoEnActual = function(id) {
         if (el) el.value = val || '';
     };
 
-    setVal('req-meca-denominacion', p.meca_denominacion || p.motivo || '');
+    setVal('req-meca-denominacion', p.meca_denominacion || p.denominacion || p.motivo || '');
     setVal('req-meca-cliente', p.cliente_nombre || 'CARGILL SACI');
-    setVal('req-meca-proveedor', p.meca_proveedor || 'SG MONTAJES SRL');
+    if (document.getElementById('req-meca-cliente') && p.cliente_id) {
+        document.getElementById('req-meca-cliente').dataset.codigo = p.cliente_id;
+    }
+    clienteSeleccionado = (typeof window.resolveClienteCompleto === 'function')
+        ? window.resolveClienteCompleto(p.cliente_nombre || 'CARGILL SACI', p.meca_planta || p.planta || 'APS')
+        : null;
+    if (!clienteSeleccionado) {
+        const bName = p.cliente_nombre || 'CARGILL SACI';
+        const bIsCargill = String(bName).toUpperCase().includes('CARGILL');
+        clienteSeleccionado = {
+            codigo: p.cliente_id || (bIsCargill ? '2' : 'CUSTOM'),
+            nombre: bName,
+            cuit: p.cuit || '',
+            domicilio: p.domicilio || '',
+            localidad: p.localidad || ''
+        };
+    }
+
+    setVal('req-meca-proveedor', p.meca_proveedor || p.proveedor || 'SG MONTAJES SRL');
     const parseDateInput = (dStr, fallback) => {
         if (!dStr) return fallback;
         if (dStr.includes('/')) {
@@ -9295,48 +9828,63 @@ window.crearPresupuestoBasadoEnActual = function(id) {
         return dStr;
     };
 
-    setVal('req-meca-fecha-oferta', new Date().toISOString().substring(0, 10));
-    setVal('req-meca-validez', p.meca_validez || '5 días');
-    if (typeof window.setValidezOfertaValue === 'function') window.setValidezOfertaValue(p.meca_validez || '5 días');
-    setVal('req-meca-planta', p.meca_planta || 'APS');
-    setVal('req-meca-nro-oc', p.meca_nro_oc || '');
-    setVal('req-meca-nro-ot', p.meca_nro_ot || '');
-    setVal('req-meca-fecha-inicio', parseDateInput(p.meca_fecha_inicio, new Date().toISOString().substring(0, 10)));
-    setVal('req-meca-duracion', p.meca_duracion || '');
-    if (typeof window.setDuracionEstimadaValue === 'function') window.setDuracionEstimadaValue(p.meca_duracion || '');
+    const todayStr = (typeof getLocalCurrentDateTimeStr === 'function') ? getLocalCurrentDateTimeStr().split('T')[0] : new Date().toISOString().substring(0, 10);
+    setVal('req-meca-fecha-oferta', todayStr);
+    setVal('req-meca-validez', p.meca_validez || p.validez || '5 días');
+    if (typeof window.setValidezOfertaValue === 'function') window.setValidezOfertaValue(p.meca_validez || p.validez || '5 días');
+    setVal('req-meca-planta', p.meca_planta || p.planta || 'APS');
+    setVal('req-meca-nro-oc', p.meca_nro_oc || p.nro_oc || '');
+    setVal('req-meca-nro-ot', p.meca_nro_ot || p.nro_ot || '');
+    setVal('req-meca-fecha-inicio', parseDateInput(p.meca_fecha_inicio || p.fecha_inicio, todayStr));
+    setVal('req-meca-duracion', p.meca_duracion || p.duracion || '');
+    if (typeof window.setDuracionEstimadaValue === 'function') window.setDuracionEstimadaValue(p.meca_duracion || p.duracion || '');
     const existingFin = document.getElementById('req-meca-fecha-fin') ? document.getElementById('req-meca-fecha-fin').value : '';
-    setVal('req-meca-fecha-fin', parseDateInput(p.meca_fecha_fin, existingFin));
-    setVal('req-meca-propuesta', p.meca_propuesta || '');
-    setVal('req-meca-personal', p.meca_personal || '');
-    setVal('req-meca-exclusiones', p.meca_exclusiones || '');
+    setVal('req-meca-fecha-fin', parseDateInput(p.meca_fecha_fin || p.fecha_fin, existingFin));
+    setVal('req-meca-propuesta', p.meca_propuesta || p.propuesta || '');
+    setVal('req-meca-personal', p.meca_personal || p.personal || '');
+    setVal('req-meca-exclusiones', p.meca_exclusiones || p.exclusiones || '');
     setVal('req-reason', p.motivo || '');
 
-    // Cargar ítems en el Paso 2
-    pedidoItems = JSON.parse(JSON.stringify(p.items || [])).map(it => {
-        // La regla de negocio indica que al basarse en otro presupuesto, las cantidades deben arrancar en 0
-        it.cantidad = 0;
-        it.cantidad_original = 0;
-        it.subtotal = 0;
-        it.subtotal_usd = 0;
+    const cotizMat = parseFloat(p.cotizacion_materiales || p.cotizacion || (window.getCotizacionMateriales ? window.getCotizacionMateriales(p) : 1450)) || 1450;
+    const reqCotizMat = document.getElementById('req-cotizacion-materiales') || document.getElementById('req-meca-cotizacion-materiales');
+    if (reqCotizMat) reqCotizMat.value = cotizMat;
+
+    const reqCurrency = document.getElementById('req-currency');
+    if (reqCurrency) {
+        reqCurrency.value = (p.moneda_id === 2 || String(p.moneda).toUpperCase() === 'USD') ? '2' : '1';
+    }
+
+    // Cargar ítems en el Paso 2 PRESERVANDO COMPLETAMENTE cantidades, supervisores y subtotales
+    pedidoItems = JSON.parse(JSON.stringify(sourceItems || [])).map(it => {
+        const q = parseFloat(String(it.cantidad !== undefined && it.cantidad !== null ? it.cantidad : (it.cantidad_original || 1)).replace(',', '.')) || 0;
+        const isUSD = (typeof window.isItemUSD === 'function') ? window.isItemUSD(it, p) : (String(it.moneda || '').toUpperCase() === 'USD' || String(it.moneda || '').toUpperCase() === 'U$D');
+        const pu = parseFloat(String(it.precio !== undefined ? it.precio : (it.precio_unitario || 0)).replace(',', '.')) || 0;
+        const puUSD = (it.precio_usd !== undefined && it.precio_usd !== null) ? parseFloat(String(it.precio_usd).replace(',', '.')) : pu;
+        const finalPu = isUSD ? puUSD : pu;
+        const sub = isUSD ? (q * finalPu * cotizMat) : (q * finalPu);
+        const subUSD = isUSD ? (q * finalPu) : null;
+
+        it.cantidad = q;
+        it.cantidad_original = q;
+        it.precio = finalPu;
+        it.precio_unitario = finalPu;
+        it.precio_usd = isUSD ? finalPu : null;
+        it.precio_ars = isUSD ? (finalPu * cotizMat) : finalPu;
+        it.cotizacion_aplicada = isUSD ? cotizMat : null;
+        it.subtotal = sub;
+        it.subtotal_usd = subUSD;
+        it.moneda = isUSD ? 'USD' : (it.moneda || 'ARS');
+        it.is_material = isUSD;
+        it.estado = 'Pendiente';
         return it;
     });
+
     if (reqTipoPresupuesto === 'Eléctrico') {
         pedidoItems = pedidoItems.filter(it => it && !String(it.codigo || '').toUpperCase().startsWith('MEC-'));
-        pedidoItems.forEach(it => {
-            if (it && it.codigo && String(it.codigo).toUpperCase().startsWith('ELE-')) {
-                const pu = parseFloat(it.precio !== undefined ? it.precio : (it.precio_unitario || 0)) || 0;
-                if (pu <= 0 && (!it.moneda || it.moneda === 'ARS')) {
-                    if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') {
-                        const b = PRESUPUESTO_ELECTRICO_STOCK.find(x => x && x.codigo === it.codigo);
-                        if (b && b.precio > 0) {
-                            it.precio = b.precio;
-                            it.precio_unitario = b.precio;
-                            it.precio_ars = b.precio;
-                        }
-                    }
-                }
-            }
-        });
+    }
+
+    if (typeof window.actualizarTablaItemsRequerimiento === 'function') {
+        window.actualizarTablaItemsRequerimiento();
     }
 
     // Resetear pestaña activa para el Paso 2
@@ -9346,7 +9894,7 @@ window.crearPresupuestoBasadoEnActual = function(id) {
     goToRequestStep(1);
 
     const tipoLabel = reqTipoPresupuesto === 'Mecánico' ? '⚙️ Presupuesto Mecánico' : '⚡ Presupuesto Eléctrico';
-    showToast(`📋 Redirigido a Gestión de Presupuestos (${tipoLabel}). Datos cargados basados en #${p.id}.`, 'success');
+    showToast(`📋 Redirigido a Gestión de Presupuestos (${tipoLabel}). Datos y cantidades cargados basados en #${p.id}.`, 'success');
 };
 
 window.cargarPresupuestoParaModificacion = function(id) {
@@ -9381,9 +9929,11 @@ window.cargarPresupuestoParaModificacion = function(id) {
     const matchedClientModif = (typeof window.resolveClienteCompleto === 'function')
         ? window.resolveClienteCompleto(p)
         : null;
+    const modifName = p.cliente_nombre || 'CARGILL SACI';
+    const modifIsCargill = String(modifName).toUpperCase().includes('CARGILL');
     clienteSeleccionado = matchedClientModif || {
-        codigo: p.cliente_id || '2',
-        nombre: p.cliente_nombre || 'CARGILL SACI',
+        codigo: p.cliente_id || (modifIsCargill ? '2' : 'CUSTOM'),
+        nombre: modifName,
         cuit: p.cuit || '',
         domicilio: p.domicilio || '',
         localidad: p.localidad || ''
@@ -9402,20 +9952,20 @@ window.cargarPresupuestoParaModificacion = function(id) {
         return dStr;
     };
 
-    setVal('req-meca-fecha-oferta', parseDateInput2(p.meca_fecha_oferta, ''));
-    setVal('req-meca-validez', p.meca_validez || '5 días');
-    if (typeof window.setValidezOfertaValue === 'function') window.setValidezOfertaValue(p.meca_validez || '5 días');
-    setVal('req-meca-planta', p.meca_planta || 'APS');
-    setVal('req-meca-nro-oc', p.meca_nro_oc || '');
-    setVal('req-meca-nro-ot', p.meca_nro_ot || '');
-    setVal('req-meca-fecha-inicio', parseDateInput2(p.meca_fecha_inicio, new Date().toISOString().substring(0, 10)));
-    setVal('req-meca-duracion', p.meca_duracion || '');
-    if (typeof window.setDuracionEstimadaValue === 'function') window.setDuracionEstimadaValue(p.meca_duracion || '');
+    setVal('req-meca-fecha-oferta', parseDateInput2(p.meca_fecha_oferta || p.fecha_oferta, ''));
+    setVal('req-meca-validez', p.meca_validez || p.validez || '5 días');
+    if (typeof window.setValidezOfertaValue === 'function') window.setValidezOfertaValue(p.meca_validez || p.validez || '5 días');
+    setVal('req-meca-planta', p.meca_planta || p.planta || 'APS');
+    setVal('req-meca-nro-oc', p.meca_nro_oc || p.nro_oc || '');
+    setVal('req-meca-nro-ot', p.meca_nro_ot || p.nro_ot || '');
+    setVal('req-meca-fecha-inicio', parseDateInput2(p.meca_fecha_inicio || p.fecha_inicio, new Date().toISOString().substring(0, 10)));
+    setVal('req-meca-duracion', p.meca_duracion || p.duracion || '');
+    if (typeof window.setDuracionEstimadaValue === 'function') window.setDuracionEstimadaValue(p.meca_duracion || p.duracion || '');
     const existingFin = document.getElementById('req-meca-fecha-fin') ? document.getElementById('req-meca-fecha-fin').value : '';
-    setVal('req-meca-fecha-fin', parseDateInput2(p.meca_fecha_fin, existingFin));
-    setVal('req-meca-propuesta', p.meca_propuesta || '');
-    setVal('req-meca-personal', p.meca_personal || '');
-    setVal('req-meca-exclusiones', p.meca_exclusiones || '');
+    setVal('req-meca-fecha-fin', parseDateInput2(p.meca_fecha_fin || p.fecha_fin, existingFin));
+    setVal('req-meca-propuesta', p.meca_propuesta || p.propuesta || '');
+    setVal('req-meca-personal', p.meca_personal || p.personal || '');
+    setVal('req-meca-exclusiones', p.meca_exclusiones || p.exclusiones || '');
     setVal('req-reason', p.motivo || '');
 
     // Set pre-filled items for Step 2
@@ -9469,24 +10019,10 @@ function confirmarPedido() {
     if (typeof window.recalcMecaExcelAll === 'function') {
         try { window.recalcMecaExcelAll(); } catch(e) {}
     }
-    if (!clienteSeleccionado) {
-        const clientVal = (document.getElementById('req-meca-cliente') && document.getElementById('req-meca-cliente').value) ||
-                          (document.getElementById('req-client') && document.getElementById('req-client').value) ||
-                          'CARGILL SACI';
-        const curPlanta = (document.getElementById('req-meca-planta') && document.getElementById('req-meca-planta').value) || 'APS';
-        clienteSeleccionado = (typeof window.resolveClienteCompleto === 'function')
-            ? window.resolveClienteCompleto(clientVal, curPlanta)
-            : null;
-        if (!clienteSeleccionado) {
-            clienteSeleccionado = {
-                codigo: '2',
-                nombre: clientVal,
-                cuit: '30-50679216-5',
-                domicilio: 'YRIGOYEN Y PUNTA QUBRACHO',
-                localidad: 'PUERTO GENERAL SAN MARTIN'
-            };
-        }
-    }
+    const curPlanta = (document.getElementById('req-meca-planta') && document.getElementById('req-meca-planta').value) || 'APS';
+    clienteSeleccionado = (typeof window._resolveActiveClientFromForm === 'function')
+        ? window._resolveActiveClientFromForm(curPlanta)
+        : clienteSeleccionado;
     if (!Array.isArray(pedidoItems) || pedidoItems.length === 0) {
         showToast('El presupuesto debe contener al menos un artículo o concepto del tarifario', 'error');
         return;
@@ -9600,27 +10136,9 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
         const transporteObj = transporteSeleccionado;
 
         // curInputPlanta ya fue obtenida al inicio de la función
-        if (!clienteSeleccionado) {
-            const clientVal = (document.getElementById('req-meca-cliente') && document.getElementById('req-meca-cliente').value) ||
-                              (document.getElementById('req-client') && document.getElementById('req-client').value) ||
-                              'CARGILL SACI';
-            clienteSeleccionado = (typeof window.resolveClienteCompleto === 'function')
-                ? window.resolveClienteCompleto(clientVal, curInputPlanta)
-                : null;
-            if (!clienteSeleccionado) {
-                clienteSeleccionado = {
-                    codigo: '2',
-                    nombre: clientVal,
-                    cuit: '30-50679216-5',
-                    domicilio: 'YRIGOYEN Y PUNTA QUBRACHO',
-                    localidad: 'PUERTO GENERAL SAN MARTIN',
-                    telefono: '',
-                    email: '',
-                    vendedor_id: '',
-                    vendedor_nombre: ''
-                };
-            }
-        }
+        clienteSeleccionado = (typeof window._resolveActiveClientFromForm === 'function')
+            ? window._resolveActiveClientFromForm(curInputPlanta)
+            : clienteSeleccionado;
 
         const user = getCurrentUser();
         const userVendedorId = (user && user.vendedor_codigo) ? user.vendedor_codigo : (clienteSeleccionado ? clienteSeleccionado.vendedor_id || '' : '');
@@ -9654,7 +10172,9 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
             targetPedido.motivo = motivo;
             targetPedido.observaciones = motivo;
             targetPedido.tipo_presupuesto = reqTipoPresupuesto || 'Eléctrico';
-            targetPedido.meca_denominacion = document.getElementById('req-meca-denominacion') ? document.getElementById('req-meca-denominacion').value : '';
+            const reqDenom = document.getElementById('req-meca-denominacion') ? document.getElementById('req-meca-denominacion').value : '';
+            targetPedido.meca_denominacion = reqDenom;
+            targetPedido.denominacion = reqDenom;
             if (document.getElementById('req-meca-cliente')) targetPedido.cliente_nombre = document.getElementById('req-meca-cliente').value;
             
             const editPlantaVal = document.getElementById('req-meca-planta') ? document.getElementById('req-meca-planta').value : '';
@@ -9663,29 +10183,52 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
                 targetPedido.planta = editPlantaVal;
             }
 
-            const targetClientResolved = (typeof window.resolveClienteCompleto === 'function')
-                ? window.resolveClienteCompleto(clienteSeleccionado || targetPedido.cliente_nombre || targetPedido, targetPedido.meca_planta || targetPedido.planta)
-                : clienteSeleccionado;
+            const targetClientResolved = (typeof window._resolveActiveClientFromForm === 'function')
+                ? window._resolveActiveClientFromForm(targetPedido.meca_planta || targetPedido.planta)
+                : ((typeof window.resolveClienteCompleto === 'function')
+                    ? window.resolveClienteCompleto(targetPedido.cliente_nombre || clienteSeleccionado || targetPedido, targetPedido.meca_planta || targetPedido.planta)
+                    : clienteSeleccionado);
 
             if (targetClientResolved) {
+                const isTargetCargill = String(targetClientResolved.nombre || '').toUpperCase().includes('CARGILL');
                 targetPedido.cliente_id = targetClientResolved.codigo || targetPedido.cliente_id;
                 targetPedido.cliente_nombre = targetClientResolved.nombre || targetPedido.cliente_nombre;
-                targetPedido.cuit = targetClientResolved.cuit || targetPedido.cuit;
-                targetPedido.domicilio = targetClientResolved.domicilio || targetPedido.domicilio;
-                targetPedido.localidad = targetClientResolved.localidad || targetPedido.localidad;
+                targetPedido.cuit = isTargetCargill ? (targetClientResolved.cuit || targetPedido.cuit) : (targetClientResolved.cuit || '');
+                targetPedido.domicilio = isTargetCargill ? (targetClientResolved.domicilio || targetPedido.domicilio) : (targetClientResolved.domicilio || '');
+                targetPedido.localidad = isTargetCargill ? (targetClientResolved.localidad || targetPedido.localidad) : (targetClientResolved.localidad || '');
             }
-            targetPedido.meca_proveedor = document.getElementById('req-meca-proveedor') ? document.getElementById('req-meca-proveedor').value : '';
-            targetPedido.meca_fecha_oferta = document.getElementById('req-meca-fecha-oferta') ? document.getElementById('req-meca-fecha-oferta').value : '';
-            targetPedido.meca_validez = document.getElementById('req-meca-validez') ? document.getElementById('req-meca-validez').value : '';
+            const reqProv = document.getElementById('req-meca-proveedor') ? document.getElementById('req-meca-proveedor').value : '';
+            targetPedido.meca_proveedor = reqProv;
+            targetPedido.proveedor = reqProv;
+            const reqOfe = document.getElementById('req-meca-fecha-oferta') ? document.getElementById('req-meca-fecha-oferta').value : '';
+            targetPedido.meca_fecha_oferta = reqOfe;
+            targetPedido.fecha_oferta = reqOfe;
+            const reqVal = document.getElementById('req-meca-validez') ? document.getElementById('req-meca-validez').value : '';
+            targetPedido.meca_validez = reqVal;
+            targetPedido.validez = reqVal;
             targetPedido.meca_nro_oc = finalNroOc;
             targetPedido.nro_oc = finalNroOc;
-            targetPedido.meca_nro_ot = document.getElementById('req-meca-nro-ot') ? document.getElementById('req-meca-nro-ot').value : '';
-            targetPedido.meca_fecha_inicio = document.getElementById('req-meca-fecha-inicio') ? document.getElementById('req-meca-fecha-inicio').value : '';
-            targetPedido.meca_duracion = document.getElementById('req-meca-duracion') ? document.getElementById('req-meca-duracion').value : '';
-            targetPedido.meca_fecha_fin = document.getElementById('req-meca-fecha-fin') ? document.getElementById('req-meca-fecha-fin').value : '';
-            targetPedido.meca_propuesta = document.getElementById('req-meca-propuesta') ? document.getElementById('req-meca-propuesta').value : '';
-            targetPedido.meca_personal = document.getElementById('req-meca-personal') ? document.getElementById('req-meca-personal').value : '';
-            targetPedido.meca_exclusiones = document.getElementById('req-meca-exclusiones') ? document.getElementById('req-meca-exclusiones').value : '';
+            const reqOt = document.getElementById('req-meca-nro-ot') ? document.getElementById('req-meca-nro-ot').value : '';
+            targetPedido.meca_nro_ot = reqOt;
+            targetPedido.nro_ot = reqOt;
+            const reqIni = document.getElementById('req-meca-fecha-inicio') ? document.getElementById('req-meca-fecha-inicio').value : '';
+            targetPedido.meca_fecha_inicio = reqIni;
+            targetPedido.fecha_inicio = reqIni;
+            const reqDur = document.getElementById('req-meca-duracion') ? document.getElementById('req-meca-duracion').value : '';
+            targetPedido.meca_duracion = reqDur;
+            targetPedido.duracion = reqDur;
+            const reqFin = document.getElementById('req-meca-fecha-fin') ? document.getElementById('req-meca-fecha-fin').value : '';
+            targetPedido.meca_fecha_fin = reqFin;
+            targetPedido.fecha_fin = reqFin;
+            const reqProp = document.getElementById('req-meca-propuesta') ? document.getElementById('req-meca-propuesta').value : '';
+            targetPedido.meca_propuesta = reqProp;
+            targetPedido.propuesta = reqProp;
+            const reqPers = document.getElementById('req-meca-personal') ? document.getElementById('req-meca-personal').value : '';
+            targetPedido.meca_personal = reqPers;
+            targetPedido.personal = reqPers;
+            const reqExcl = document.getElementById('req-meca-exclusiones') ? document.getElementById('req-meca-exclusiones').value : '';
+            targetPedido.meca_exclusiones = reqExcl;
+            targetPedido.exclusiones = reqExcl;
             targetPedido.cotizacion_materiales = (window.getCotizacionMateriales ? window.getCotizacionMateriales(targetPedido) : targetPedido.cotizacion_materiales) || targetPedido.cotizacion_materiales || 1450;
             targetPedido.cotizacion = targetPedido.cotizacion_materiales;
             if (typeof window.savePresupuestoCotizacion === 'function') {
@@ -9704,6 +10247,8 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
             }));
 
             window.pedidoEnEdicionId = null;
+            if (typeof window.clearPresupuestoFormDraft === 'function') window.clearPresupuestoFormDraft();
+            if (typeof window.markPresupuestoPendingSync === 'function') window.markPresupuestoPendingSync(targetPedido);
             try { saveData(); } catch(e) {}
             if (typeof window.guardarPresupuestoEnSupabase === 'function') {
                 await window.guardarPresupuestoEnSupabase(targetPedido);
@@ -9741,12 +10286,15 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
                 finalItemState = 'Autorizado';
             }
 
-            const rawClientInputVal = (document.getElementById('req-meca-cliente') && document.getElementById('req-meca-cliente').value) ? document.getElementById('req-meca-cliente').value : '';
+            const rawClientInputVal = (document.getElementById('req-meca-cliente') && document.getElementById('req-meca-cliente').value) ? document.getElementById('req-meca-cliente').value.trim() : '';
             const plantaInputVal = (document.getElementById('req-meca-planta') && document.getElementById('req-meca-planta').value) ? document.getElementById('req-meca-planta').value : '';
             
-            const newClientResolved = (typeof window.resolveClienteCompleto === 'function')
-                ? window.resolveClienteCompleto(clienteSeleccionado || rawClientInputVal || 'CARGILL SACI', plantaInputVal)
-                : clienteSeleccionado;
+            const newClientResolved = (typeof window._resolveActiveClientFromForm === 'function')
+                ? window._resolveActiveClientFromForm(plantaInputVal)
+                : ((typeof window.resolveClienteCompleto === 'function')
+                    ? window.resolveClienteCompleto(rawClientInputVal || clienteSeleccionado || 'CARGILL SACI', plantaInputVal)
+                    : clienteSeleccionado);
+            if (newClientResolved) clienteSeleccionado = newClientResolved;
 
             const plantaSeleccionada = plantaInputVal ||
                 ((newClientResolved && newClientResolved.localidad && newClientResolved.localidad.toUpperCase().includes('SAN MARTIN')) ? 'PGSM' : 'VGG');
@@ -9754,7 +10302,7 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
             const newPedido = {
                 id: targetId,
                 fecha: getLocalCurrentDateTimeStr(),
-                cliente_id: newClientResolved ? newClientResolved.codigo : '2',
+                cliente_id: newClientResolved ? newClientResolved.codigo : (rawClientInputVal && !rawClientInputVal.toUpperCase().includes('CARGILL') ? 'CUSTOM' : '2'),
                 cliente_nombre: newClientResolved ? newClientResolved.nombre : (rawClientInputVal || 'CARGILL SACI'),
                 cuit: newClientResolved ? (newClientResolved.cuit || '') : '',
                 domicilio: newClientResolved ? (newClientResolved.domicilio || '') : '',
@@ -9785,19 +10333,31 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
                 motivo: motivo,
                 observaciones: motivo,
                 tipo_presupuesto: reqTipoPresupuesto || 'Eléctrico',
+                denominacion: document.getElementById('req-meca-denominacion') ? document.getElementById('req-meca-denominacion').value : '',
                 meca_denominacion: document.getElementById('req-meca-denominacion') ? document.getElementById('req-meca-denominacion').value : '',
+                proveedor: document.getElementById('req-meca-proveedor') ? document.getElementById('req-meca-proveedor').value : '',
                 meca_proveedor: document.getElementById('req-meca-proveedor') ? document.getElementById('req-meca-proveedor').value : '',
+                fecha_oferta: document.getElementById('req-meca-fecha-oferta') ? document.getElementById('req-meca-fecha-oferta').value : '',
                 meca_fecha_oferta: document.getElementById('req-meca-fecha-oferta') ? document.getElementById('req-meca-fecha-oferta').value : '',
+                validez: document.getElementById('req-meca-validez') ? document.getElementById('req-meca-validez').value : '',
                 meca_validez: document.getElementById('req-meca-validez') ? document.getElementById('req-meca-validez').value : '',
+                planta: document.getElementById('req-meca-planta') ? document.getElementById('req-meca-planta').value : '',
                 meca_planta: document.getElementById('req-meca-planta') ? document.getElementById('req-meca-planta').value : '',
                 meca_nro_oc: finalNroOc,
                 nro_oc: finalNroOc,
+                nro_ot: document.getElementById('req-meca-nro-ot') ? document.getElementById('req-meca-nro-ot').value : '',
                 meca_nro_ot: document.getElementById('req-meca-nro-ot') ? document.getElementById('req-meca-nro-ot').value : '',
+                fecha_inicio: document.getElementById('req-meca-fecha-inicio') ? document.getElementById('req-meca-fecha-inicio').value : '',
                 meca_fecha_inicio: document.getElementById('req-meca-fecha-inicio') ? document.getElementById('req-meca-fecha-inicio').value : '',
+                duracion: document.getElementById('req-meca-duracion') ? document.getElementById('req-meca-duracion').value : '',
                 meca_duracion: document.getElementById('req-meca-duracion') ? document.getElementById('req-meca-duracion').value : '',
+                fecha_fin: document.getElementById('req-meca-fecha-fin') ? document.getElementById('req-meca-fecha-fin').value : '',
                 meca_fecha_fin: document.getElementById('req-meca-fecha-fin') ? document.getElementById('req-meca-fecha-fin').value : '',
+                propuesta: document.getElementById('req-meca-propuesta') ? document.getElementById('req-meca-propuesta').value : '',
                 meca_propuesta: document.getElementById('req-meca-propuesta') ? document.getElementById('req-meca-propuesta').value : '',
+                personal: document.getElementById('req-meca-personal') ? document.getElementById('req-meca-personal').value : '',
                 meca_personal: document.getElementById('req-meca-personal') ? document.getElementById('req-meca-personal').value : '',
+                exclusiones: document.getElementById('req-meca-exclusiones') ? document.getElementById('req-meca-exclusiones').value : '',
                 meca_exclusiones: document.getElementById('req-meca-exclusiones') ? document.getElementById('req-meca-exclusiones').value : '',
                 cotizacion_materiales: (() => {
                     const reqInp = document.getElementById('req-cotizacion-materiales') || document.getElementById('req-meca-cotizacion-materiales');
@@ -9828,6 +10388,8 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
             };
 
             appData.pedidos.push(newPedido);
+            if (typeof window.clearPresupuestoFormDraft === 'function') window.clearPresupuestoFormDraft();
+            if (typeof window.markPresupuestoPendingSync === 'function') window.markPresupuestoPendingSync(newPedido);
             if (typeof window.savePresupuestoCotizacion === 'function') {
                 window.savePresupuestoCotizacion(newPedido.id, newPedido.cotizacion_materiales);
             }
@@ -9895,6 +10457,9 @@ window.onRequiereAuthToggle = function() {
 };
 
 window.resetRequestFormComplete = function() {
+    if (typeof window.clearPresupuestoFormDraft === 'function') {
+        window.clearPresupuestoFormDraft();
+    }
     window.pedidoEnEdicionId = null;
     window.pedidoEnReutilizacion = false;
     const formReq = document.getElementById('form-request-ped');
@@ -9911,7 +10476,10 @@ window.resetRequestFormComplete = function() {
     ];
     idsToClear.forEach(id => {
         const el = document.getElementById(id);
-        if (el) el.value = '';
+        if (el) {
+            el.value = '';
+            if (el.dataset && el.dataset.codigo) delete el.dataset.codigo;
+        }
     });
 
     const todayStr = getLocalDateStr();
@@ -12774,8 +13342,16 @@ window.saveTempEdits = function() {
         const el = document.getElementById(id);
         return el ? el.value : null;
     };
-    if (getEditVal('auth-edit-meca-denominacion') !== null) pedidoActivo.meca_denominacion = getEditVal('auth-edit-meca-denominacion');
-    if (getEditVal('auth-edit-meca-propuesta') !== null) pedidoActivo.meca_propuesta = getEditVal('auth-edit-meca-propuesta');
+    if (getEditVal('auth-edit-meca-denominacion') !== null) {
+        const val = getEditVal('auth-edit-meca-denominacion');
+        pedidoActivo.meca_denominacion = val;
+        pedidoActivo.denominacion = val;
+    }
+    if (getEditVal('auth-edit-meca-propuesta') !== null) {
+        const val = getEditVal('auth-edit-meca-propuesta');
+        pedidoActivo.meca_propuesta = val;
+        pedidoActivo.propuesta = val;
+    }
     if (getEditVal('auth-edit-meca-cliente') !== null) {
         const newCliName = getEditVal('auth-edit-meca-cliente');
         const oldCliName = pedidoActivo.cliente_nombre;
@@ -12816,9 +13392,21 @@ window.saveTempEdits = function() {
         const authHeaderOcMat = document.getElementById('auth-header-nro-oc-mat-val');
         if (authHeaderOcMat) authHeaderOcMat.innerText = valOcMat || '-';
     }
-    if (getEditVal('auth-edit-meca-proveedor') !== null) pedidoActivo.meca_proveedor = getEditVal('auth-edit-meca-proveedor');
-    if (getEditVal('auth-edit-meca-oferta') !== null) pedidoActivo.meca_fecha_oferta = getEditVal('auth-edit-meca-oferta');
-    if (getEditVal('auth-edit-meca-validez') !== null) pedidoActivo.meca_validez = getEditVal('auth-edit-meca-validez');
+    if (getEditVal('auth-edit-meca-proveedor') !== null) {
+        const val = getEditVal('auth-edit-meca-proveedor');
+        pedidoActivo.meca_proveedor = val;
+        pedidoActivo.proveedor = val;
+    }
+    if (getEditVal('auth-edit-meca-oferta') !== null) {
+        const val = getEditVal('auth-edit-meca-oferta');
+        pedidoActivo.meca_fecha_oferta = val;
+        pedidoActivo.fecha_oferta = val;
+    }
+    if (getEditVal('auth-edit-meca-validez') !== null) {
+        const val = getEditVal('auth-edit-meca-validez');
+        pedidoActivo.meca_validez = val;
+        pedidoActivo.validez = val;
+    }
     const editedPlanta = getEditVal('auth-edit-meca-planta') || getEditVal('auth-edit-meca-planta-orig');
     if (editedPlanta !== null) {
         const oldPlanta = pedidoActivo.meca_planta || pedidoActivo.planta;
@@ -12853,13 +13441,41 @@ window.saveTempEdits = function() {
         : (pedidoActivo.oc_mano_obra || pedidoActivo.oc_materiales || '');
     pedidoActivo.meca_nro_oc = combinedOc;
     pedidoActivo.nro_oc = combinedOc;
-    if (getEditVal('auth-edit-meca-nro-ot') !== null) pedidoActivo.meca_nro_ot = getEditVal('auth-edit-meca-nro-ot');
-    if (getEditVal('auth-edit-meca-inicio') !== null) pedidoActivo.meca_fecha_inicio = getEditVal('auth-edit-meca-inicio');
-    if (getEditVal('auth-edit-meca-duracion') !== null) pedidoActivo.meca_duracion = getEditVal('auth-edit-meca-duracion');
-    if (getEditVal('auth-edit-meca-fin') !== null) pedidoActivo.meca_fecha_fin = getEditVal('auth-edit-meca-fin');
-    if (getEditVal('auth-edit-meca-propuesta') !== null) pedidoActivo.meca_propuesta = getEditVal('auth-edit-meca-propuesta');
-    if (getEditVal('auth-edit-meca-personal') !== null) pedidoActivo.meca_personal = getEditVal('auth-edit-meca-personal');
-    if (getEditVal('auth-edit-meca-exclusiones') !== null) pedidoActivo.meca_exclusiones = getEditVal('auth-edit-meca-exclusiones');
+    if (getEditVal('auth-edit-meca-nro-ot') !== null) {
+        const val = getEditVal('auth-edit-meca-nro-ot');
+        pedidoActivo.meca_nro_ot = val;
+        pedidoActivo.nro_ot = val;
+    }
+    if (getEditVal('auth-edit-meca-inicio') !== null) {
+        const val = getEditVal('auth-edit-meca-inicio');
+        pedidoActivo.meca_fecha_inicio = val;
+        pedidoActivo.fecha_inicio = val;
+    }
+    if (getEditVal('auth-edit-meca-duracion') !== null) {
+        const val = getEditVal('auth-edit-meca-duracion');
+        pedidoActivo.meca_duracion = val;
+        pedidoActivo.duracion = val;
+    }
+    if (getEditVal('auth-edit-meca-fin') !== null) {
+        const val = getEditVal('auth-edit-meca-fin');
+        pedidoActivo.meca_fecha_fin = val;
+        pedidoActivo.fecha_fin = val;
+    }
+    if (getEditVal('auth-edit-meca-propuesta') !== null) {
+        const val = getEditVal('auth-edit-meca-propuesta');
+        pedidoActivo.meca_propuesta = val;
+        pedidoActivo.propuesta = val;
+    }
+    if (getEditVal('auth-edit-meca-personal') !== null) {
+        const val = getEditVal('auth-edit-meca-personal');
+        pedidoActivo.meca_personal = val;
+        pedidoActivo.personal = val;
+    }
+    if (getEditVal('auth-edit-meca-exclusiones') !== null) {
+        const val = getEditVal('auth-edit-meca-exclusiones');
+        pedidoActivo.meca_exclusiones = val;
+        pedidoActivo.exclusiones = val;
+    }
 
     // Save reason/observations
     const reasonInput = document.getElementById('auth-reason-input-edit');
@@ -13149,7 +13765,9 @@ window.guardarModificacionesPedido = async function() {
             : (q * pr);
         return sum + sub;
     }, 0);
-    realOrder.meca_denominacion = pedidoActivo.meca_denominacion || pedidoActivo.motivo || '';
+    const denomVal = pedidoActivo.meca_denominacion || pedidoActivo.denominacion || pedidoActivo.motivo || '';
+    realOrder.meca_denominacion = denomVal;
+    realOrder.denominacion = denomVal;
     realOrder.cliente_id = pedidoActivo.cliente_id || realOrder.cliente_id || '';
     realOrder.cliente_nombre = pedidoActivo.cliente_nombre || '';
     realOrder.domicilio = pedidoActivo.domicilio || '';
@@ -13158,20 +13776,42 @@ window.guardarModificacionesPedido = async function() {
     realOrder.condicion_iva = pedidoActivo.condicion_iva || 'RESPONSABLE INSCRIPTO';
     realOrder.fecha_entrega = pedidoActivo.fecha_entrega || '';
     realOrder.oc_materiales = pedidoActivo.oc_materiales || '';
-    realOrder.meca_proveedor = pedidoActivo.meca_proveedor || '';
-    realOrder.meca_fecha_oferta = pedidoActivo.meca_fecha_oferta || '';
-    realOrder.meca_validez = pedidoActivo.meca_validez || '';
-    realOrder.meca_planta = pedidoActivo.meca_planta || pedidoActivo.planta || '';
-    realOrder.planta = realOrder.meca_planta;
-    realOrder.meca_fecha_inicio = pedidoActivo.meca_fecha_inicio || '';
-    realOrder.meca_duracion = pedidoActivo.meca_duracion || '';
-    realOrder.meca_fecha_fin = pedidoActivo.meca_fecha_fin || '';
-    realOrder.meca_propuesta = pedidoActivo.meca_propuesta || '';
-    realOrder.meca_personal = pedidoActivo.meca_personal || '';
-    realOrder.meca_exclusiones = pedidoActivo.meca_exclusiones || '';
-    realOrder.meca_nro_oc = pedidoActivo.meca_nro_oc || '';
-    realOrder.nro_oc = pedidoActivo.meca_nro_oc || '';
-    realOrder.meca_nro_ot = pedidoActivo.meca_nro_ot || '';
+    const provVal = pedidoActivo.meca_proveedor || pedidoActivo.proveedor || 'SG MONTAJES SRL';
+    realOrder.meca_proveedor = provVal;
+    realOrder.proveedor = provVal;
+    const ofertaVal = pedidoActivo.meca_fecha_oferta || pedidoActivo.fecha_oferta || '';
+    realOrder.meca_fecha_oferta = ofertaVal;
+    realOrder.fecha_oferta = ofertaVal;
+    const validezVal = pedidoActivo.meca_validez || pedidoActivo.validez || '';
+    realOrder.meca_validez = validezVal;
+    realOrder.validez = validezVal;
+    const plantaVal = pedidoActivo.meca_planta || pedidoActivo.planta || '';
+    realOrder.meca_planta = plantaVal;
+    realOrder.planta = plantaVal;
+    const inicioVal = pedidoActivo.meca_fecha_inicio || pedidoActivo.fecha_inicio || '';
+    realOrder.meca_fecha_inicio = inicioVal;
+    realOrder.fecha_inicio = inicioVal;
+    const duracionVal = pedidoActivo.meca_duracion || pedidoActivo.duracion || '';
+    realOrder.meca_duracion = duracionVal;
+    realOrder.duracion = duracionVal;
+    const finVal = pedidoActivo.meca_fecha_fin || pedidoActivo.fecha_fin || '';
+    realOrder.meca_fecha_fin = finVal;
+    realOrder.fecha_fin = finVal;
+    const propuestaVal = pedidoActivo.meca_propuesta || pedidoActivo.propuesta || '';
+    realOrder.meca_propuesta = propuestaVal;
+    realOrder.propuesta = propuestaVal;
+    const personalVal = pedidoActivo.meca_personal || pedidoActivo.personal || '';
+    realOrder.meca_personal = personalVal;
+    realOrder.personal = personalVal;
+    const exclusionesVal = pedidoActivo.meca_exclusiones || pedidoActivo.exclusiones || '';
+    realOrder.meca_exclusiones = exclusionesVal;
+    realOrder.exclusiones = exclusionesVal;
+    const nroOcVal = pedidoActivo.meca_nro_oc || pedidoActivo.nro_oc || '';
+    realOrder.meca_nro_oc = nroOcVal;
+    realOrder.nro_oc = nroOcVal;
+    const nroOtVal = pedidoActivo.meca_nro_ot || pedidoActivo.nro_ot || '';
+    realOrder.meca_nro_ot = nroOtVal;
+    realOrder.nro_ot = nroOtVal;
 
     realOrder.condicion_id = pedidoActivo.condicion_id;
     realOrder.condicion_nombre = pedidoActivo.condicion_nombre;
@@ -13188,6 +13828,7 @@ window.guardarModificacionesPedido = async function() {
         window.savePresupuestoCotizacion(realOrder.id, realOrder.cotizacion_materiales);
     }
 
+    const pCotiz = parseFloat(realOrder.cotizacion_materiales || realOrder.cotizacion || 1450) || 1450;
     realOrder.items = activeItems.map(item => {
         const q = parseFloat(String(item.cantidad || '0').replace(',', '.')) || 0;
         const pr = parseFloat(String(item.precio !== undefined ? item.precio : (item.precio_unitario !== undefined ? item.precio_unitario : 0)).replace(',', '.')) || 0;
@@ -13201,7 +13842,9 @@ window.guardarModificacionesPedido = async function() {
             precio: pr,
             precio_unitario: pr,
             precio_usd: isUSD ? (item.precio_usd || pr) : null,
+            precio_ars: isUSD ? ((item.precio_usd || pr) * pCotiz) : pr,
             subtotal_usd: isUSD ? (item.subtotal_usd || (q * (item.precio_usd || pr))) : null,
+            cotizacion_aplicada: isUSD ? pCotiz : null,
             moneda: isUSD ? 'USD' : (item.moneda || 'ARS'),
             is_material: (item.is_material !== undefined && item.is_material !== null) ? Boolean(item.is_material) : isUSD,
             cantidad_original: item.cantidad_original !== undefined ? item.cantidad_original : q,
@@ -13847,7 +14490,11 @@ window.verDetallePedido = function(id, explicitMode) {
     const rawCliDom = cleanVal(effectiveDom, clientInfo ? clientInfo.domicilio : '-').toUpperCase();
     const rawCliLoc = cleanVal(effectiveLoc, clientInfo ? clientInfo.localidad : '-').toUpperCase();
     const rawCliIva = cleanVal(p.condicion_iva, clientInfo ? clientInfo.condicion_iva : 'RESPONSABLE INSCRIPTO').toUpperCase();
-    const rawCliCuit = formatCuitDisplay(cleanVal(p.cuit, clientInfo ? clientInfo.cuit : '-'));
+    const rawCuitClean = String(p.cuit || '').replace(/\D/g, '');
+    const effectiveCuit = (!isCliCargill && rawCuitClean === '30506792165')
+        ? (clientInfo ? clientInfo.cuit : '-')
+        : cleanVal(p.cuit, clientInfo ? clientInfo.cuit : '-');
+    const rawCliCuit = formatCuitDisplay(effectiveCuit);
     const rawCliCond = cleanConditionName(cleanVal(p.condicion_nombre, clientInfo ? clientInfo.condicion_nombre : (p.forma_pago || 'CONTADO'))).toUpperCase();
     let parsedMo = p.oc_mano_obra || '';
     let parsedMat = p.oc_materiales || '';
@@ -15041,7 +15688,11 @@ window.imprimirPresupuestoModal = async function() {
 
             const rawCliDom = (effDom || (clientInfo ? clientInfo.domicilio : '-') || '-').toUpperCase();
             const rawCliLoc = (effLoc || (clientInfo ? clientInfo.localidad : '-') || '-').toUpperCase();
-            const rawCliCuit = formatCuitDisplay(pedidoActivo.cuit || (clientInfo ? clientInfo.cuit : '-'));
+            const pCuitClean = String(pedidoActivo.cuit || '').replace(/\D/g, '');
+            const effCuit = (!isCliCargill && pCuitClean === '30506792165')
+                ? (clientInfo ? clientInfo.cuit : '-')
+                : (pedidoActivo.cuit || (clientInfo ? clientInfo.cuit : '-'));
+            const rawCliCuit = formatCuitDisplay(effCuit);
             const rawCliEnt = (pedidoActivo.fecha_entrega || pedidoActivo.meca_fecha_fin || pedidoActivo.fecha || '-');
             const rawCliCond = cleanConditionName(pedidoActivo.condicion_nombre || pedidoActivo.forma_pago || 'CONTADO').toUpperCase();
             const rawNroPres = (typeof formatPresupuestoCodigo === 'function' ? formatPresupuestoCodigo(pedidoActivo) : (pedidoActivo.id || '-'));
@@ -18641,9 +19292,9 @@ window.toggleMecaItemCurrency = function(code) {
             if (hasExplicitUSD && typeof window.getItemPriceFor === 'function') {
                 targetPrice = window.getItemPriceFor(code, curPlanta, 'USD');
             }
-        }
-        if (targetPrice > 5000) {
-            targetPrice = Math.round((targetPrice / cotizMat) * 100) / 100;
+            if (targetPrice > 50000) {
+                targetPrice = Math.round((targetPrice / cotizMat) * 100) / 100;
+            }
         }
     } else {
         // Al volver a ARS: si hay un precio actual en USD en el campo, convertirlo a pesos por cotizMat
@@ -18711,6 +19362,9 @@ window.toggleMecaItemCurrency = function(code) {
         window.recalcMecaExcelRow(qtyInput);
     } else if (typeof window.recalcMecaExcelAll === 'function') {
         window.recalcMecaExcelAll();
+    }
+    if (typeof window.savePresupuestoFormDraft === 'function') {
+        window.savePresupuestoFormDraft(true);
     }
 
     // Si pasó a USD y está en 0, auto-enfocamos el campo para que puedan ingresar el valor fácilmente
@@ -18995,26 +19649,33 @@ if (curPlanta === 'APA') curPlanta = 'APS';
 
             if (isUSD) {
                 // Para ítems USD: Respetar precio guardado en el ítem existente (precio_usd o precio)
+                let cameFromExplicitUsd = false;
                 if (existing && existing.precio_usd !== undefined && existing.precio_usd !== null && parseFloat(existing.precio_usd) > 0) {
                     numItemPrice = parseFloat(existing.precio_usd) || 0;
-                } else if (existing && existing.moneda === 'USD' && existing.precio !== undefined && existing.precio !== null && parseFloat(existing.precio) > 0) {
+                    cameFromExplicitUsd = true;
+                } else if (existing && (existing.moneda === 'USD' || existing.moneda === 'U$D') && existing.precio !== undefined && existing.precio !== null && parseFloat(existing.precio) > 0) {
                     numItemPrice = parseFloat(existing.precio) || 0;
-                } else if (existing && existing.moneda === 'USD' && existing.precio_unitario !== undefined && existing.precio_unitario !== null && parseFloat(existing.precio_unitario) > 0) {
+                    cameFromExplicitUsd = true;
+                } else if (existing && (existing.moneda === 'USD' || existing.moneda === 'U$D') && existing.precio_unitario !== undefined && existing.precio_unitario !== null && parseFloat(existing.precio_unitario) > 0) {
                     numItemPrice = parseFloat(existing.precio_unitario) || 0;
+                    cameFromExplicitUsd = true;
                 } else if (hasCustom && typeof window.getItemPriceFor === 'function') {
                     numItemPrice = window.getItemPriceFor(item.codigo, curPlanta, 'USD');
+                    cameFromExplicitUsd = true;
                 } else if (item.precio_usd && parseFloat(item.precio_usd) > 0) {
                     numItemPrice = parseFloat(item.precio_usd);
-                } else if (item.moneda === 'USD' && item.precio && parseFloat(item.precio) > 0) {
+                    cameFromExplicitUsd = true;
+                } else if ((item.moneda === 'USD' || item.moneda === 'U$D') && item.precio && parseFloat(item.precio) > 0) {
                     numItemPrice = parseFloat(item.precio);
+                    cameFromExplicitUsd = true;
                 } else if (item.precio && parseFloat(item.precio) > 0) {
                     // Si el catálogo está en ARS pero el ítem se muestra en USD, convertir por cotizMat
                     numItemPrice = Math.round((parseFloat(item.precio) / cotizMat) * 100) / 100;
                 } else {
                     numItemPrice = 0;
                 }
-                // Si por alguna razón numItemPrice quedó en pesos (ej: 84.088) en USD, convertirlo
-                if (numItemPrice > 5000 && (!item.precio_usd || item.precio_usd <= 0)) {
+                // Solo convertir si quedó un residuo ARS sin precio USD explícito (> 50000)
+                if (!cameFromExplicitUsd && numItemPrice > 50000 && (!item.precio_usd || item.precio_usd <= 0)) {
                     numItemPrice = Math.round((numItemPrice / cotizMat) * 100) / 100;
                 }
             } else {
@@ -19340,7 +20001,13 @@ window.onMecaPriceInputChange = function(input) {
     let itemCurrency = (input.getAttribute('data-currency') || 'ARS').toUpperCase();
     const isElecItem = String(code || '').toUpperCase().trim().startsWith('ELE-') || (typeof reqTipoPresupuesto !== 'undefined' && reqTipoPresupuesto === 'Eléctrico');
     if (isElecItem) {
-        if (!window._itemExplicitCurrency || window._itemExplicitCurrency[code] !== 'USD' || newPrice > 500) {
+        const hasExplicitUsd = (window._itemExplicitCurrency && window._itemExplicitCurrency[code] === 'USD') || itemCurrency === 'USD' || itemCurrency === 'U$D';
+        if (hasExplicitUsd) {
+            itemCurrency = 'USD';
+            input.setAttribute('data-currency', 'USD');
+            window._itemExplicitCurrency = window._itemExplicitCurrency || {};
+            window._itemExplicitCurrency[code] = 'USD';
+        } else {
             itemCurrency = 'ARS';
             input.setAttribute('data-currency', 'ARS');
             const btn = document.querySelector(`.meca-currency-toggle-btn[data-code="${code}"]`);
@@ -19402,20 +20069,34 @@ window.onMecaPriceInputChange = function(input) {
                 }
             }
             const customPrices = (typeof getCustomItemPrices === 'function') ? getCustomItemPrices() : {};
+            const touchedKeys = [];
             if (curPlanta) {
                 customPrices[`${code}_${curPlanta}_${itemCurrency}`] = newPrice;
-                if (itemCurrency === 'ARS') customPrices[`${code}_${curPlanta}`] = newPrice;
+                touchedKeys.push(`${code}_${curPlanta}_${itemCurrency}`);
+                if (itemCurrency === 'ARS') {
+                    customPrices[`${code}_${curPlanta}`] = newPrice;
+                    touchedKeys.push(`${code}_${curPlanta}`);
+                }
             } else {
                 customPrices[`${code}_${itemCurrency}`] = newPrice;
-                if (itemCurrency === 'ARS') customPrices[code] = newPrice;
+                touchedKeys.push(`${code}_${itemCurrency}`);
+                if (itemCurrency === 'ARS') {
+                    customPrices[code] = newPrice;
+                    touchedKeys.push(code);
+                }
                 if (isElecItem) {
                     customPrices[`${code}_APS_${itemCurrency}`] = newPrice;
                     customPrices[`${code}_APG_${itemCurrency}`] = newPrice;
+                    touchedKeys.push(`${code}_APS_${itemCurrency}`, `${code}_APG_${itemCurrency}`);
                     if (itemCurrency === 'ARS') {
                         customPrices[`${code}_APS`] = newPrice;
                         customPrices[`${code}_APG`] = newPrice;
+                        touchedKeys.push(`${code}_APS`, `${code}_APG`);
                     }
                 }
+            }
+            if (typeof window.markDirtyPriceKeys === 'function') {
+                window.markDirtyPriceKeys(touchedKeys);
             }
             localStorage.setItem('PRESUPUESTO_CUSTOM_PRICES', JSON.stringify(customPrices));
             if (typeof appData !== 'undefined' && appData) {
@@ -19439,7 +20120,11 @@ window.onMecaPriceInputBlur = function(input) {
     const isElecItem = String(code || '').toUpperCase().trim().startsWith('ELE-') || (typeof reqTipoPresupuesto !== 'undefined' && reqTipoPresupuesto === 'Eléctrico');
     let itemCurrency = (input.getAttribute('data-currency') || 'ARS').toUpperCase();
     if (isElecItem) {
-        if (!window._itemExplicitCurrency || window._itemExplicitCurrency[code] !== 'USD' || newPrice > 500) {
+        const hasExplicitUsd = (window._itemExplicitCurrency && window._itemExplicitCurrency[code] === 'USD') || itemCurrency === 'USD' || itemCurrency === 'U$D';
+        if (hasExplicitUsd) {
+            itemCurrency = 'USD';
+            input.setAttribute('data-currency', 'USD');
+        } else {
             itemCurrency = 'ARS';
             input.setAttribute('data-currency', 'ARS');
         }
@@ -19479,6 +20164,19 @@ window.onMecaPriceInputBlur = function(input) {
             u = pItem.unidad;
             pItem.precio = newPrice;
             pItem.precio_unitario = newPrice;
+            pItem.moneda = itemCurrency;
+            const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1;
+            if (isUSD) {
+                pItem.precio_usd = newPrice;
+                pItem.precio_ars = newPrice * cotizMat;
+                pItem.subtotal_usd = (pItem.cantidad || 0) * newPrice;
+                pItem.subtotal = (pItem.cantidad || 0) * newPrice * cotizMat;
+            } else {
+                pItem.precio_ars = newPrice;
+                pItem.precio_usd = null;
+                pItem.subtotal = (pItem.cantidad || 0) * newPrice;
+                pItem.subtotal_usd = null;
+            }
         }
     }
     if (!det && typeof getActiveStockCatalog === 'function') {
@@ -19926,6 +20624,9 @@ if (curPlanta === 'APA') curPlanta = 'APS';
         if (typeof recalcAuthTotal === 'function') {
             recalcAuthTotal();
         }
+    }
+    if (typeof window.savePresupuestoFormDraft === 'function') {
+        window.savePresupuestoFormDraft(false);
     }
 };
 
@@ -25166,7 +25867,7 @@ window.recalcularPreciosPorPlanta = function() {
 // versiones y datos automáticamente, incluso si nunca recargan la página.
 // ====================================================================
 
-window.CURRENT_APP_VERSION = '546';
+window.CURRENT_APP_VERSION = '566';
 window.PAGE_LOADED_AT = Date.now();
 window._lastAppUpdateTs = new Date().toISOString();
 window._updateBannerDismissedUntil = 0;
