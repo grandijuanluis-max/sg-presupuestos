@@ -41,7 +41,7 @@ window.findPedidoIndex = function(id) {
 };
 
 // --- ESTADO INICIAL Y ALMACENAMIENTO (SUPABASE DIRECT SYNC) ---
-console.warn('✅✅✅ APP.JS v556 - FUENTE DE DATOS EXCLUSIVA: SUPABASE ✅✅✅');
+console.warn('✅✅✅ APP.JS v573 - FUENTE DE DATOS EXCLUSIVA: SUPABASE ✅✅✅');
 try {
     localStorage.removeItem('PRESUPUESTOS_ITEMS_CACHE_V3');
 } catch(e) {}
@@ -79,15 +79,6 @@ window.isItemCustom = function(itemOrCode) {
 window.isMecanicoItemBase = window.isItemBase;
 window.isMecanicoItemCustom = window.isItemCustom;
 
-// Sanear de inmediato lista negra local: nunca almacenar códigos oficiales base
-try {
-    const rawDel = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
-    const cleanedDel = rawDel.filter(c => !window.isItemBase(c));
-    if (cleanedDel.length !== rawDel.length) {
-        localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(cleanedDel));
-    }
-} catch(e) {}
-
 // Bases de datos globales centralizadas (Sincronizadas dinámicamente desde Supabase)
 window.clientesDB = window.clientesDB || [];
 window.condicionesDB = window.condicionesDB || [
@@ -109,6 +100,88 @@ var transportesDB = window.transportesDB;
 var vendedoresDB = window.vendedoresDB;
 var stockDB = window.stockDB;
 var presupuestosCatalogDB = window.presupuestosCatalogDB;
+
+// Función universal de purga definitiva de un ítem en memoria, DOM y localStorage
+window.purgeItemEverywhere = function(targetCode) {
+    if (!targetCode) return;
+    const cd = String(targetCode).split('_')[0].trim().toUpperCase();
+    if (!cd || cd === 'UNDEFINED' || cd === 'NULL') return;
+
+    // 1. Eliminar de arrays en memoria
+    if (typeof window.presupuestosCatalogDB !== 'undefined' && Array.isArray(window.presupuestosCatalogDB)) {
+        window.presupuestosCatalogDB = window.presupuestosCatalogDB.filter(x => x && String(x.codigo).trim().toUpperCase() !== cd);
+    }
+    if (typeof window.presupuestoMecanicoDB !== 'undefined' && Array.isArray(window.presupuestoMecanicoDB)) {
+        window.presupuestoMecanicoDB = window.presupuestoMecanicoDB.filter(x => x && String(x.codigo).trim().toUpperCase() !== cd);
+    }
+    if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_ELECTRICO_STOCK)) {
+        for (let i = PRESUPUESTO_ELECTRICO_STOCK.length - 1; i >= 0; i--) {
+            if (PRESUPUESTO_ELECTRICO_STOCK[i] && String(PRESUPUESTO_ELECTRICO_STOCK[i].codigo).trim().toUpperCase() === cd) {
+                PRESUPUESTO_ELECTRICO_STOCK.splice(i, 1);
+            }
+        }
+    }
+    if (typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_MECANICO_STOCK)) {
+        for (let i = PRESUPUESTO_MECANICO_STOCK.length - 1; i >= 0; i--) {
+            if (PRESUPUESTO_MECANICO_STOCK[i] && String(PRESUPUESTO_MECANICO_STOCK[i].codigo).trim().toUpperCase() === cd) {
+                PRESUPUESTO_MECANICO_STOCK.splice(i, 1);
+            }
+        }
+    }
+    if (typeof window.stockDB !== 'undefined' && Array.isArray(window.stockDB)) {
+        window.stockDB = window.stockDB.filter(x => x && String(x.codigo).trim().toUpperCase() !== cd);
+    }
+    if (typeof pedidoItems !== 'undefined' && Array.isArray(pedidoItems)) {
+        pedidoItems = pedidoItems.filter(x => x && String(x.codigo).trim().toUpperCase() !== cd);
+    }
+
+    // 2. Persistir en PRESUPUESTO_DELETED_STOCK
+    try {
+        let deletedList = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
+        if (!deletedList.includes(cd)) {
+            deletedList.push(cd);
+            localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedList));
+        }
+    } catch(e) {}
+
+    // 3. Eliminar de PRESUPUESTO_CUSTOM_ITEMS
+    try {
+        let customItems = JSON.parse(localStorage.getItem('PRESUPUESTO_CUSTOM_ITEMS') || '[]');
+        if (Array.isArray(customItems)) {
+            customItems = customItems.filter(it => it && String(it.codigo).trim().toUpperCase() !== cd);
+            localStorage.setItem('PRESUPUESTO_CUSTOM_ITEMS', JSON.stringify(customItems));
+        }
+    } catch(e) {}
+
+    // 4. Limpiar claves de precios en customPrices
+    try {
+        let customPrices = JSON.parse(localStorage.getItem('PRESUPUESTO_CUSTOM_PRICES') || '{}');
+        let altered = false;
+        Object.keys(customPrices).forEach(k => {
+            if (k === cd || k.startsWith(`${cd}_`)) {
+                delete customPrices[k];
+                altered = true;
+            }
+        });
+        if (altered) localStorage.setItem('PRESUPUESTO_CUSTOM_PRICES', JSON.stringify(customPrices));
+    } catch(e) {}
+
+    // 5. Eliminar del DOM inmediatamente
+    try {
+        document.querySelectorAll(`.meca-excel-input[data-code="${cd}"], tr:has([data-code="${cd}"]), [data-code="${cd}"]`).forEach(el => {
+            const tr = el.closest('tr');
+            if (tr) tr.remove();
+            else el.remove();
+        });
+    } catch(eDom) {}
+
+    // 6. Refrescar vistas si están presentes
+    try {
+        if (typeof window.renderMecanicoExcelGrid === 'function') window.renderMecanicoExcelGrid();
+        if (typeof window.actualizarTablaItemsRequerimiento === 'function') window.actualizarTablaItemsRequerimiento();
+        if (typeof renderStockTable === 'function') renderStockTable();
+    } catch(eRnd) {}
+};
 
 // Sanitizar nombres de condición para asegurar que la condición siempre sea por defecto '30 DIAS'
 function cleanConditionName(val) {
@@ -1163,6 +1236,13 @@ window.mergeRemotePresupuestosConLocal = function(remoteRows, existingPedidosMap
 
     Object.keys(pendingMap).forEach(pid => {
         const entry = pendingMap[pid];
+        // Si el registro pendiente tiene más de 1 hora, descartarlo para no resucitar registros borrados en Supabase
+        if (entry && entry.updatedAt && (Date.now() - entry.updatedAt > 60 * 60 * 1000)) {
+            if (typeof window.clearPresupuestoPendingSync === 'function') {
+                window.clearPresupuestoPendingSync(pid);
+            }
+            return;
+        }
         const localP = (entry && entry.pedido) ? entry.pedido : (existingPedidosMap ? existingPedidosMap[pid] : null);
         if (localP) {
             mergedById[pid] = JSON.parse(JSON.stringify(localP));
@@ -1517,7 +1597,9 @@ function initSupabaseSync(callback) {
                             }
                         });
                         const remoteIds = new Set(data.map(p => String(p.id).trim()));
-                        appData.pedidos = normalizePresupuestosRubro(data || []);
+                        appData.pedidos = (typeof window.mergeRemotePresupuestosConLocal === 'function')
+                            ? window.mergeRemotePresupuestosConLocal(data || [], existingPedidosMap)
+                            : normalizePresupuestosRubro(data || []);
                         appData.pedidos.forEach(p => {
                             const pid = String(p.id).trim();
                             const cachedItems = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(pid) : null;
@@ -1589,18 +1671,15 @@ function initSupabaseSync(callback) {
             let deletedStock = [];
             try {
                 deletedStock = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
-                const cleanedDeleted = deletedStock.filter(c => !window.isItemBase(c));
-                if (cleanedDeleted.length !== deletedStock.length) {
-                    deletedStock = cleanedDeleted;
-                    localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedStock));
-                }
             } catch(e) {}
 
             tarRes.data.forEach(function(row) {
                 if (!row || !row.codigo) return;
-                if (row.estado === 'ELIMINADOS') {
-                    if (!window.isItemBase(row.codigo) && !deletedStock.includes(row.codigo)) {
+                const cUpper = String(row.codigo).trim().toUpperCase();
+                if (row.estado === 'ELIMINADOS' || deletedStock.includes(row.codigo) || deletedStock.includes(cUpper)) {
+                    if (!deletedStock.includes(row.codigo)) {
                         deletedStock.push(row.codigo);
+                        try { localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedStock)); } catch(e) {}
                     }
                     return;
                 }
@@ -1654,11 +1733,71 @@ function initSupabaseSync(callback) {
                 dbByCode[row.codigo].push(row);
             });
 
+            const validCodes = new Set(Object.keys(dbByCode).map(k => String(k).trim().toUpperCase()));
+
+            // Supabase es la única fuente de verdad: cualquier código base que ya no exista en Supabase fue borrado
+            if (typeof window.OFFICIAL_BASE_ELECTRICO_CODES !== 'undefined') {
+                window.OFFICIAL_BASE_ELECTRICO_CODES.forEach(c => {
+                    const cu = String(c).trim().toUpperCase();
+                    if (!validCodes.has(cu)) {
+                        if (!deletedStock.includes(cu)) deletedStock.push(cu);
+                    }
+                });
+            }
+            if (typeof window.OFFICIAL_BASE_MECANICO_CODES !== 'undefined') {
+                window.OFFICIAL_BASE_MECANICO_CODES.forEach(c => {
+                    const cu = String(c).trim().toUpperCase();
+                    if (!validCodes.has(cu)) {
+                        if (!deletedStock.includes(cu)) deletedStock.push(cu);
+                    }
+                });
+            }
+            deletedStock = Array.from(new Set(deletedStock.map(c => String(c).trim().toUpperCase())));
+            try { localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedStock)); } catch(e) {}
+
+            // Purgar PRESUPUESTO_ELECTRICO_STOCK in situ
+            if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_ELECTRICO_STOCK)) {
+                for (let i = PRESUPUESTO_ELECTRICO_STOCK.length - 1; i >= 0; i--) {
+                    const c = String(PRESUPUESTO_ELECTRICO_STOCK[i]?.codigo || '').trim().toUpperCase();
+                    if (!validCodes.has(c) || deletedStock.includes(c)) {
+                        PRESUPUESTO_ELECTRICO_STOCK.splice(i, 1);
+                    }
+                }
+            }
+            // Purgar PRESUPUESTO_MECANICO_STOCK in situ
+            if (typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_MECANICO_STOCK)) {
+                for (let i = PRESUPUESTO_MECANICO_STOCK.length - 1; i >= 0; i--) {
+                    const c = String(PRESUPUESTO_MECANICO_STOCK[i]?.codigo || '').trim().toUpperCase();
+                    if (!validCodes.has(c) || deletedStock.includes(c)) {
+                        PRESUPUESTO_MECANICO_STOCK.splice(i, 1);
+                    }
+                }
+            }
+            // Purgar stockDB in situ
+            if (typeof window.stockDB !== 'undefined' && Array.isArray(window.stockDB)) {
+                window.stockDB = window.stockDB.filter(x => x && validCodes.has(String(x.codigo).trim().toUpperCase()) && !deletedStock.includes(String(x.codigo).trim().toUpperCase()));
+            }
+            // Purgar PRESUPUESTO_CUSTOM_ITEMS de localStorage
+            try {
+                let customItems = JSON.parse(localStorage.getItem('PRESUPUESTO_CUSTOM_ITEMS') || '[]');
+                if (Array.isArray(customItems)) {
+                    customItems = customItems.filter(ci => ci && validCodes.has(String(ci.codigo).trim().toUpperCase()) && !deletedStock.includes(String(ci.codigo).trim().toUpperCase()));
+                    localStorage.setItem('PRESUPUESTO_CUSTOM_ITEMS', JSON.stringify(customItems));
+                }
+            } catch(e) {}
+
             // Reconstruir catálogo Eléctrico (toma el precio personalizado o actualizado disponible)
-            // LOS ÍTEMS BASE DEL STOCK ELÉCTRICO NUNCA SE FILTRAN NI ELIMINAN
             if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') {
                 const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1450;
                 window.presupuestosCatalogDB = PRESUPUESTO_ELECTRICO_STOCK
+                    .filter(baseItem => {
+                        const c = String(baseItem.codigo || '').trim().toUpperCase();
+                        if (deletedStock.includes(baseItem.codigo) || deletedStock.includes(c)) return false;
+                        if (tarRes.data && tarRes.data.length > 0) {
+                            return Boolean(dbByCode[baseItem.codigo]);
+                        }
+                        return true;
+                    })
                     .map(baseItem => {
                         const rows = dbByCode[baseItem.codigo] || [];
                         const arsRow = rows.find(r => r.moneda === 'ARS' || String(r.id).endsWith('_ARS')) ||
@@ -1742,8 +1881,16 @@ function initSupabaseSync(callback) {
                 const seenKeys = new Set(); // clave: `${codigo}_${planta}`
                 const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1;
 
-                // 1. Procesar items del stock base (Mecánicos protegidos de eliminación)
+                // 1. Procesar items del stock base
                 PRESUPUESTO_MECANICO_STOCK
+                    .filter(baseItem => {
+                        const c = String(baseItem.codigo || '').trim().toUpperCase();
+                        if (deletedStock.includes(baseItem.codigo) || deletedStock.includes(c)) return false;
+                        if (tarRes.data && tarRes.data.length > 0) {
+                            return Boolean(dbByCode[baseItem.codigo]);
+                        }
+                        return true;
+                    })
                     .forEach(baseItem => {
                         const rows = dbByCode[baseItem.codigo];
                         const isLabor = (
@@ -1798,7 +1945,7 @@ function initSupabaseSync(callback) {
                                     descripcion: cleanDetalle,
                                     subrubro: arsRow.subrubro || baseItem.subrubro
                                 });
-                            } else {
+                            } else if (!tarRes.data || tarRes.data.length === 0) {
                                 const explicitUsd = (window._itemExplicitCurrency && window._itemExplicitCurrency[baseItem.codigo] === 'USD') || (baseItem.moneda === 'USD' || baseItem.moneda === 'U$D');
                                 mecaArr.push({
                                     ...baseItem,
@@ -1982,197 +2129,14 @@ function initSupabaseSync(callback) {
                 }
             } catch(eRnd) {}
 
-            // Auto-sincronizar ítems huérfanos locales (materiales o conceptos guardados localmente que falten en Supabase)
-            if (typeof window.sincronizarMaterialesFaltantesASupabase === 'function') {
-                window.sincronizarMaterialesFaltantesASupabase(dbByCode);
-            }
-        } else {
-            // Si la tabla tarifario en Supabase está vacía o sin datos, inicializar sembrando el catálogo oficial completo
-            if (typeof window.sincronizarMaterialesFaltantesASupabase === 'function') {
-                window.sincronizarMaterialesFaltantesASupabase({});
-            }
+            // Supabase es la única fuente de verdad: no auto-sincronizar ni re-sembrar ítems
         }
     }).catch(function(tarErr) {
         console.warn("Aviso al consultar tabla 'tarifario' en Supabase:", tarErr);
     });
 
-    // Función para auto-sincronizar ítems y materiales creados localmente que no existen aún en Supabase
-    window.sincronizarMaterialesFaltantesASupabase = async function(existingDbByCode = null) {
-        try {
-            const dbClient = (typeof getDbClient === 'function') ? getDbClient() : (typeof client !== 'undefined' ? client : null);
-            if (!dbClient) return;
-
-            let dbCodes = new Set();
-            if (existingDbByCode && typeof existingDbByCode === 'object') {
-                Object.keys(existingDbByCode).forEach(c => dbCodes.add(String(c).toUpperCase().trim()));
-            } else {
-                const { data } = await dbClient.from('tarifario').select('codigo');
-                if (data && Array.isArray(data)) {
-                    data.forEach(r => { if (r && r.codigo) dbCodes.add(String(r.codigo).toUpperCase().trim()); });
-                }
-            }
-
-            const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1450;
-            const missingItems = new Map();
-
-            const scanItem = (it, defaultRubro = 'Eléctrico') => {
-                if (!it || !it.codigo) return;
-                const cd = String(it.codigo).toUpperCase().trim();
-                if (!cd || cd === '-' || cd === 'NONE' || cd === 'UNDEFINED') return;
-                if (dbCodes.has(cd)) return;
-                if (missingItems.has(cd)) return;
-
-                const isBase = (typeof window.isItemBase === 'function') ? window.isItemBase(cd) : false;
-                const isElec = cd.startsWith('ELE-') || (it.rubro === 'Eléctrico') || (defaultRubro === 'Eléctrico');
-                const rubroVal = isElec ? 'Eléctrico' : 'Mecánico';
-                const sub = String(it.subrubro || '').trim();
-                const isMat = (
-                    sub.toLowerCase().includes('material') ||
-                    sub.toLowerCase().includes('equipo') ||
-                    String(it.moneda || '').toUpperCase() === 'USD' ||
-                    it.is_material === true ||
-                    (!['hs', 'hora', 'horas'].includes(String(it.udm || it.unidad || '').toLowerCase().trim()) && !sub.toLowerCase().includes('mano de obra'))
-                );
-
-                missingItems.set(cd, {
-                    codigo: it.codigo,
-                    detalle: String(it.detalle || it.descripcion || cd).trim(),
-                    rubro: rubroVal,
-                    subrubro: sub || (isMat ? 'Materiales y Equipos' : 'Mano de Obra MANTENIMIENTO'),
-                    unidad: String(it.udm || it.unidad || (isMat ? 'c/u' : 'Hs')).trim(),
-                    precio: parseFloat(it.precio !== undefined ? it.precio : it.precio_unitario) || 0,
-                    moneda: (String(it.moneda || '').toUpperCase() === 'USD' || (isMat && !isBase)) ? 'USD' : (it.moneda || 'ARS'),
-                    is_custom: !isBase,
-                    planta: String(it.planta || '').trim().toUpperCase()
-                });
-            };
-
-            // Escanear stocks oficiales base primero para garantizar que nunca falten en Supabase
-            if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_ELECTRICO_STOCK)) {
-                PRESUPUESTO_ELECTRICO_STOCK.forEach(it => scanItem(it, 'Eléctrico'));
-            }
-            if (typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_MECANICO_STOCK)) {
-                PRESUPUESTO_MECANICO_STOCK.forEach(it => scanItem(it, 'Mecánico'));
-            }
-            if (Array.isArray(window.presupuestosCatalogDB)) {
-                window.presupuestosCatalogDB.forEach(it => scanItem(it, 'Eléctrico'));
-            }
-            if (Array.isArray(window.presupuestoMecanicoDB)) {
-                window.presupuestoMecanicoDB.forEach(it => scanItem(it, 'Mecánico'));
-            }
-            if (typeof appData !== 'undefined' && appData && Array.isArray(appData.pedidos)) {
-                appData.pedidos.forEach(p => {
-                    if (p && Array.isArray(p.items)) {
-                        p.items.forEach(it => scanItem(it, p.tipo_presupuesto || 'Eléctrico'));
-                    }
-                });
-            }
-
-            if (missingItems.size === 0) return;
-
-            console.log(`🔄 Detectados ${missingItems.size} ítems no presentes en Supabase tarifario. Sincronizando...`);
-
-            const upsertBatch = [];
-            missingItems.forEach(it => {
-                const isUSD = (it.moneda === 'USD');
-                const numUSD = isUSD ? it.precio : (it.precio > 0 ? Math.round((it.precio / cotizMat) * 100) / 100 : 0);
-                const numARS = isUSD ? Math.round(it.precio * cotizMat) : it.precio;
-                const isBase = !it.is_custom;
-
-                if (it.rubro === 'Mecánico') {
-                    ['APS', 'APG'].forEach(p => {
-                        upsertBatch.push({
-                            id: `${it.codigo}_${p}_ARS`,
-                            codigo: it.codigo,
-                            detalle: it.detalle,
-                            rubro: 'Mecánico',
-                            subrubro: it.subrubro,
-                            unidad: it.unidad,
-                            precio: numARS,
-                            stock: 999,
-                            estado: 'ACTIVOS',
-                            is_custom: !isBase,
-                            planta: p,
-                            moneda: 'ARS'
-                        });
-                        upsertBatch.push({
-                            id: `${it.codigo}_${p}_USD`,
-                            codigo: it.codigo,
-                            detalle: it.detalle,
-                            rubro: 'Mecánico',
-                            subrubro: it.subrubro,
-                            unidad: it.unidad,
-                            precio: numUSD,
-                            stock: 999,
-                            estado: 'ACTIVOS',
-                            is_custom: !isBase,
-                            planta: p,
-                            moneda: 'USD'
-                        });
-                    });
-                } else {
-                    // Eléctrico
-                    if (isBase) {
-                        upsertBatch.push({
-                            id: it.codigo,
-                            codigo: it.codigo,
-                            detalle: it.detalle,
-                            rubro: 'Eléctrico',
-                            subrubro: it.subrubro,
-                            unidad: it.unidad,
-                            precio: numARS,
-                            stock: 999,
-                            estado: 'ACTIVOS',
-                            is_custom: false,
-                            planta: '',
-                            moneda: it.moneda || 'ARS'
-                        });
-                    } else {
-                        upsertBatch.push({
-                            id: `${it.codigo}_ARS`,
-                            codigo: it.codigo,
-                            detalle: it.detalle,
-                            rubro: 'Eléctrico',
-                            subrubro: it.subrubro,
-                            unidad: it.unidad,
-                            precio: numARS,
-                            stock: 999,
-                            estado: 'ACTIVOS',
-                            is_custom: true,
-                            planta: '',
-                            moneda: 'ARS'
-                        });
-                        upsertBatch.push({
-                            id: `${it.codigo}_USD`,
-                            codigo: it.codigo,
-                            detalle: it.detalle,
-                            rubro: 'Eléctrico',
-                            subrubro: it.subrubro,
-                            unidad: it.unidad,
-                            precio: numUSD,
-                            stock: 999,
-                            estado: 'ACTIVOS',
-                            is_custom: true,
-                            planta: '',
-                            moneda: 'USD'
-                        });
-                    }
-                }
-            });
-
-            if (upsertBatch.length > 0) {
-                const res = await dbClient.from('tarifario').upsert(upsertBatch, { onConflict: 'id' });
-                if (res && res.error) {
-                    console.warn("Aviso al auto-sincronizar ítems en Supabase tarifario:", res.error);
-                } else {
-                    console.log(`✅ ${missingItems.size} ítems sincronizados correctamente en la tabla tarifario de Supabase.`);
-                    missingItems.forEach((_, cd) => dbCodes.add(cd));
-                }
-            }
-        } catch(eSync) {
-            console.warn("Aviso en sincronizarMaterialesFaltantesASupabase:", eSync);
-        }
-    };
+    // Supabase es la única fuente de verdad: jamás re-sembrar ni auto-upsertar ítems borrados
+    window.sincronizarMaterialesFaltantesASupabase = async function() { return; };
 
     // Función para sanear y actualizar presupuestos eléctricos existentes (elimina ítems mecánicos colados, restaura precios en 0 y recalcula totales)
     window.actualizarPresupuestosElectricosExistentes = async function() {
@@ -2858,6 +2822,7 @@ function initSupabaseSync(callback) {
                         }
                     });
                 }
+                const pendingSyncMap = (typeof window.getPresupuestoPendingSyncMap === 'function') ? window.getPresupuestoPendingSyncMap() : {};
                 // Pre-asignar ítems reales a cada fila remota desde caché o memoria ANTES de normalizar
                 pRes.data.forEach(p => {
                     const pid = String(p.id).trim();
@@ -2869,10 +2834,17 @@ function initSupabaseSync(callback) {
                     }
                     if (existingPedidosMap[pid]) {
                         const oldP = existingPedidosMap[pid];
-                        if (!p.estado && oldP.estado) {
+                        const isPending = Boolean(pendingSyncMap[pid]);
+                        if ((isPending || !p.estado) && oldP.estado) {
                             p.estado = oldP.estado;
                         }
-                        if (!p.nro_oc && (oldP.nro_oc || oldP.meca_nro_oc)) {
+                        if (isPending && oldP.motivo_rechazo) {
+                            p.motivo_rechazo = oldP.motivo_rechazo;
+                        }
+                        if (isPending && oldP.fecha_resolucion) {
+                            p.fecha_resolucion = oldP.fecha_resolucion;
+                        }
+                        if ((isPending || !p.nro_oc) && (oldP.nro_oc || oldP.meca_nro_oc)) {
                             p.nro_oc = oldP.nro_oc || oldP.meca_nro_oc;
                             p.meca_nro_oc = p.nro_oc;
                         }
@@ -3286,28 +3258,36 @@ function initSupabaseSync(callback) {
                     }, function(payload) {
                         const item = payload.new;
                         if (payload.eventType === 'DELETE' && payload.old) {
-                            const oldCode = payload.old.codigo || payload.old.id;
-                            if (typeof window.isItemBase === 'function' && window.isItemBase(oldCode)) {
-                                return; // Proteger ítems base de eliminación accidental
+                            const rawId = payload.old.codigo || payload.old.id || '';
+                            const cleanCode = String(rawId).split('_')[0].trim().toUpperCase();
+                            if (cleanCode && typeof window.purgeItemEverywhere === 'function') {
+                                window.purgeItemEverywhere(cleanCode);
+                                console.log("🗑️ Realtime: Ítem eliminado permanentemente:", cleanCode);
                             }
-                            if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') {
-                                const idxE = PRESUPUESTO_ELECTRICO_STOCK.findIndex(x => x.codigo === oldCode);
-                                if (idxE !== -1) PRESUPUESTO_ELECTRICO_STOCK.splice(idxE, 1);
-                            }
-                            if (typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined') {
-                                const idxM = PRESUPUESTO_MECANICO_STOCK.findIndex(x => x.codigo === oldCode);
-                                if (idxM !== -1) PRESUPUESTO_MECANICO_STOCK.splice(idxM, 1);
-                            }
-                            if (typeof window.presupuestosCatalogDB !== 'undefined' && Array.isArray(window.presupuestosCatalogDB)) {
-                                window.presupuestosCatalogDB = window.presupuestosCatalogDB.filter(x => x.codigo !== oldCode);
-                            }
-                            if (typeof window.presupuestoMecanicoDB !== 'undefined' && Array.isArray(window.presupuestoMecanicoDB)) {
-                                window.presupuestoMecanicoDB = window.presupuestoMecanicoDB.filter(x => x.codigo !== oldCode);
-                            }
-                            if (typeof window.renderMecanicoExcelGrid === 'function') window.renderMecanicoExcelGrid();
                             return;
                         }
-                        if (item && item.codigo) {
+                        if (payload.eventType === 'UPDATE' && item && item.estado === 'ELIMINADOS') {
+                            const rawId = item.codigo || item.id || '';
+                            const cleanCode = String(rawId).split('_')[0].trim().toUpperCase();
+                            if (cleanCode && typeof window.purgeItemEverywhere === 'function') {
+                                window.purgeItemEverywhere(cleanCode);
+                                console.log("🗑️ Realtime: Ítem marcado como ELIMINADOS permanentemente:", cleanCode);
+                            }
+                            return;
+                        }
+                        if (item && item.codigo && item.estado !== 'ELIMINADOS') {
+                            const rawId = item.codigo || item.id || '';
+                            const cleanCode = String(rawId).split('_')[0].trim().toUpperCase();
+                            let deletedStock = [];
+                            try { deletedStock = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]'); } catch(e) {}
+                            if (deletedStock.includes(cleanCode)) {
+                                if (payload.eventType === 'INSERT' && item.estado === 'ACTIVOS') {
+                                    deletedStock = deletedStock.filter(c => c !== cleanCode);
+                                    try { localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedStock)); } catch(e) {}
+                                } else {
+                                    return;
+                                }
+                            }
                             const nPrice = parseFloat(item.precio) || 0;
                             const customPrices = getCustomItemPrices();
                             let key = item.codigo;
@@ -3922,8 +3902,11 @@ window.sincronizarEstadoPresupuestoEnSupabase = async function(p) {
     const motivoVal = String(p.motivo_rechazo || '').trim();
     const fechaResVal = String(p.fecha_resolucion || '').trim();
 
-    // 1. Persistir inmediatamente en memoria y localStorage
+    // 1. Persistir inmediatamente en memoria y localStorage + blindaje pendiente
     try {
+        if (typeof window.markPresupuestoPendingSync === 'function') {
+            window.markPresupuestoPendingSync(p);
+        }
         localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appData));
     } catch(e) {}
 
@@ -3947,13 +3930,16 @@ window.sincronizarEstadoPresupuestoEnSupabase = async function(p) {
             } else {
                 synced = true;
                 console.log(`☁️ Supabase: Estado de presupuesto ${pid} sincronizado a "${estadoVal}"`);
+                if (typeof window.clearPresupuestoPendingSync === 'function') {
+                    window.clearPresupuestoPendingSync(pid);
+                }
             }
         } catch(err) {
             console.error("Error sincronizando estado en Supabase SDK:", err);
         }
     }
 
-    // 3. Si no pudo por SDK o hubo error, fallback directo REST
+    // 3. Si no pudo por SDK o hubo error, fallback directo REST con timeout controlado
     if (!synced) {
         try {
             const config = (typeof getSupabaseConfig === 'function') ? getSupabaseConfig() : { url: 'https://amkkuwgatjcbiyrykuoy.supabase.co', anonKey: 'sb_publishable_I5bemh3YRuiTNkMzWyCA3A_D_aqFlNJ' };
@@ -3963,6 +3949,8 @@ window.sincronizarEstadoPresupuestoEnSupabase = async function(p) {
                 'Content-Type': 'application/json',
                 'Prefer': 'return=minimal'
             };
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 4500);
             const patchRes = await fetch(`${config.url}/rest/v1/presupuestos?id=eq.${encodeURIComponent(pid)}`, {
                 method: 'PATCH',
                 headers: headers,
@@ -3972,11 +3960,16 @@ window.sincronizarEstadoPresupuestoEnSupabase = async function(p) {
                     motivo_rechazo: motivoVal,
                     facturado_porcentaje: parseFloat(p.facturado_porcentaje || 0) || 0,
                     monto_facturado: parseFloat(p.monto_facturado || 0) || 0
-                })
+                }),
+                signal: controller.signal
             });
+            clearTimeout(timeoutId);
             if (patchRes.ok) {
                 synced = true;
                 console.log(`☁️ Supabase REST: Estado de presupuesto ${pid} sincronizado a "${estadoVal}"`);
+                if (typeof window.clearPresupuestoPendingSync === 'function') {
+                    window.clearPresupuestoPendingSync(pid);
+                }
             } else {
                 console.warn("Aviso REST patch estado:", await patchRes.text());
             }
@@ -3987,7 +3980,13 @@ window.sincronizarEstadoPresupuestoEnSupabase = async function(p) {
 
     // 4. Fallback final completo: guardarPresupuestoEnSupabase
     if (!synced && typeof window.guardarPresupuestoEnSupabase === 'function') {
-        await window.guardarPresupuestoEnSupabase(p);
+        const fullSaveRes = await window.guardarPresupuestoEnSupabase(p);
+        if (fullSaveRes && fullSaveRes.success) {
+            synced = true;
+            if (typeof window.clearPresupuestoPendingSync === 'function') {
+                window.clearPresupuestoPendingSync(pid);
+            }
+        }
     }
 
     return { success: synced };
@@ -4165,7 +4164,7 @@ window.initSupabaseSync = initSupabaseSync;
 window.initFirebaseSync = initSupabaseSync;
 
 // -- NOTIFICACIONES --
-function addNotification(userId, message, linkTaskId = null) {
+function addNotification(userId, message, linkTaskId = null, skipSave = false) {
     if (!appData.notifications) appData.notifications = [];
     appData.notifications.unshift({
         id: generateId(),
@@ -4175,8 +4174,10 @@ function addNotification(userId, message, linkTaskId = null) {
         timestamp: new Date().toISOString(),
         taskId: linkTaskId
     });
-    saveData();
-    renderNotifications();
+    if (!skipSave) {
+        saveData();
+        renderNotifications();
+    }
 }
 
 function renderNotifications() {
@@ -7155,6 +7156,24 @@ const PRESUPUESTO_MECANICO_STOCK = [
 ];
 
 
+// Purgar inmediatamente ítems marcados como eliminados del catálogo base antes de inicializar
+try {
+    const initDel = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
+    if (Array.isArray(initDel) && initDel.length > 0) {
+        const delSet = new Set(initDel.map(c => String(c).trim().toUpperCase()));
+        for (let i = PRESUPUESTO_ELECTRICO_STOCK.length - 1; i >= 0; i--) {
+            if (delSet.has(String(PRESUPUESTO_ELECTRICO_STOCK[i]?.codigo).trim().toUpperCase())) {
+                PRESUPUESTO_ELECTRICO_STOCK.splice(i, 1);
+            }
+        }
+        for (let i = PRESUPUESTO_MECANICO_STOCK.length - 1; i >= 0; i--) {
+            if (delSet.has(String(PRESUPUESTO_MECANICO_STOCK[i]?.codigo).trim().toUpperCase())) {
+                PRESUPUESTO_MECANICO_STOCK.splice(i, 1);
+            }
+        }
+    }
+} catch(eInitDel) {}
+
 window.PRESUPUESTO_ELECTRICO_STOCK = PRESUPUESTO_ELECTRICO_STOCK;
 window.PRESUPUESTO_MECANICO_STOCK = PRESUPUESTO_MECANICO_STOCK;
 window.presupuestosCatalogDB = PRESUPUESTO_ELECTRICO_STOCK;
@@ -7239,39 +7258,30 @@ try {
 
 function getActiveStockCatalog() {
     let cat = [];
+    let deletedStock = [];
+    try {
+        deletedStock = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
+    } catch(e) {}
+    const isDeleted = (cd) => {
+        if (!cd) return false;
+        const u = String(cd).trim().toUpperCase();
+        return deletedStock.includes(cd) || deletedStock.includes(u);
+    };
+
     if (reqTipoPresupuesto === 'Eléctrico') {
         if (Array.isArray(window.presupuestosCatalogDB) && window.presupuestosCatalogDB.length > 0) {
-            // Garantizar que todos los ítems base oficiales de PRESUPUESTO_ELECTRICO_STOCK estén presentes
-            if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_ELECTRICO_STOCK)) {
-                const existingCodes = new Set(window.presupuestosCatalogDB.map(x => x && x.codigo));
-                PRESUPUESTO_ELECTRICO_STOCK.forEach(b => {
-                    if (b && b.codigo && !existingCodes.has(b.codigo)) {
-                        window.presupuestosCatalogDB.push({
-                            ...b,
-                            precio: b.precio || 0,
-                            precio_unitario: b.precio || 0,
-                            detalle: b.detalle,
-                            descripcion: b.detalle,
-                            subrubro: (b.subrubro && (b.subrubro.includes('Material') || b.subrubro.includes('Equipo'))) ? 'Materiales y Equipos' : b.subrubro,
-                            moneda: b.moneda || 'ARS',
-                            is_custom: false
-                        });
-                    }
-                });
-            }
-            cat = window.presupuestosCatalogDB;
+            cat = window.presupuestosCatalogDB.filter(x => x && !isDeleted(x.codigo));
         } else if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') {
-            cat = PRESUPUESTO_ELECTRICO_STOCK;
+            cat = PRESUPUESTO_ELECTRICO_STOCK.filter(x => x && !isDeleted(x.codigo));
         }
     } else if (reqTipoPresupuesto === 'Mecánico' && typeof window.presupuestoMecanicoDB !== 'undefined' && window.presupuestoMecanicoDB.length > 0) {
-        // Usa la base de datos construida desde Supabase que SI tiene las plantas
-        cat = window.presupuestoMecanicoDB;
+        cat = window.presupuestoMecanicoDB.filter(x => x && !isDeleted(x.codigo));
     } else if (reqTipoPresupuesto === 'Mecánico' && typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined') {
-        cat = PRESUPUESTO_MECANICO_STOCK;
+        cat = PRESUPUESTO_MECANICO_STOCK.filter(x => x && !isDeleted(x.codigo));
     } else if (typeof stockDB !== 'undefined' && stockDB.length > 0) {
-        cat = stockDB;
+        cat = stockDB.filter(x => x && !isDeleted(x.codigo));
     } else {
-        cat = (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') ? PRESUPUESTO_ELECTRICO_STOCK : [];
+        cat = (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') ? PRESUPUESTO_ELECTRICO_STOCK.filter(x => x && !isDeleted(x.codigo)) : [];
     }
     return applyCustomPricesToCatalog(cat);
 }
@@ -10250,8 +10260,10 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
             if (typeof window.clearPresupuestoFormDraft === 'function') window.clearPresupuestoFormDraft();
             if (typeof window.markPresupuestoPendingSync === 'function') window.markPresupuestoPendingSync(targetPedido);
             try { saveData(); } catch(e) {}
+            if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
+            if (typeof window.renderFacturacionTable === 'function') window.renderFacturacionTable();
             if (typeof window.guardarPresupuestoEnSupabase === 'function') {
-                await window.guardarPresupuestoEnSupabase(targetPedido);
+                window.guardarPresupuestoEnSupabase(targetPedido).catch(e => console.warn(e));
             }
             showToast(`Presupuesto ${targetId} modificado correctamente.`, 'success');
             try { verDetallePedido(targetId); } catch(e) {}
@@ -10387,22 +10399,25 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
                 }))
             };
 
-            appData.pedidos.push(newPedido);
+            appData.pedidos.unshift(newPedido);
             if (typeof window.clearPresupuestoFormDraft === 'function') window.clearPresupuestoFormDraft();
             if (typeof window.markPresupuestoPendingSync === 'function') window.markPresupuestoPendingSync(newPedido);
             if (typeof window.savePresupuestoCotizacion === 'function') {
                 window.savePresupuestoCotizacion(newPedido.id, newPedido.cotizacion_materiales);
             }
             try { saveData(); } catch(e) {}
-            let supOk = false;
+            if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
+            if (typeof window.renderFacturacionTable === 'function') window.renderFacturacionTable();
+
             if (typeof window.guardarPresupuestoEnSupabase === 'function') {
-                const supRes = await window.guardarPresupuestoEnSupabase(newPedido);
-                if (supRes && supRes.success) {
-                    supOk = true;
-                    console.log(`☁️ Supabase: Presupuesto ${targetId} guardado y sincronizado con éxito.`);
-                } else {
-                    console.error("Aviso al guardar en Supabase:", supRes ? supRes.error : 'Unknown');
-                }
+                window.guardarPresupuestoEnSupabase(newPedido).then(supRes => {
+                    if (supRes && supRes.success) {
+                        console.log(`☁️ Supabase: Presupuesto ${targetId} guardado y sincronizado con éxito.`);
+                        if (typeof window.clearPresupuestoPendingSync === 'function') {
+                            window.clearPresupuestoPendingSync(targetId);
+                        }
+                    }
+                }).catch(err => console.error("Aviso guardando en Supabase:", err));
             }
 
             if (isReqAuth) {
@@ -10961,10 +10976,14 @@ window.editarOrdenesDeCompra = async function(id) {
         if (p.estado !== 'Aprobado con OC' && p.estado !== 'Facturado Parcial' && p.estado !== 'Facturado Total') {
             p.estado = 'Aprobado con OC';
             p.fecha_resolucion = new Date().toLocaleDateString('es-AR');
+            p.ultimo_cambio_estado_fecha = new Date().toISOString();
+        }
+        if (typeof window.markPresupuestoPendingSync === 'function') {
+            window.markPresupuestoPendingSync(p);
         }
         saveData();
         if (typeof window.sincronizarEstadoPresupuestoEnSupabase === 'function') {
-            window.sincronizarEstadoPresupuestoEnSupabase(p);
+            window.sincronizarEstadoPresupuestoEnSupabase(p).catch(e => console.warn(e));
         }
         showToast(`✅ Órdenes de Compra guardadas: MO: ${cleanMo || '-'} | MAT: ${cleanMat || '-'}`, 'success');
         if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
@@ -11013,14 +11032,6 @@ window.editarOrdenesDeCompra = async function(id) {
                 } else {
                     moInput.focus();
                 }
-                const onEnter = (e) => {
-                    if (e.key === 'Enter') {
-                        e.preventDefault();
-                        Swal.clickConfirm();
-                    }
-                };
-                moInput.addEventListener('keydown', onEnter);
-                matInput.addEventListener('keydown', onEnter);
             }
         },
         preConfirm: () => {
@@ -11052,6 +11063,7 @@ window.editarOrdenesDeCompra = async function(id) {
     if (!previousWasApprovedConOc) {
         p.estado = 'Aprobado con OC';
         p.fecha_resolucion = new Date().toLocaleDateString('es-AR');
+        p.ultimo_cambio_estado_fecha = new Date().toISOString();
     }
 
     if (typeof pedidoActivo !== 'undefined' && pedidoActivo && String(pedidoActivo.id) === String(p.id)) {
@@ -11086,14 +11098,19 @@ window.editarOrdenesDeCompra = async function(id) {
         }
     }
 
+    if (typeof window.markPresupuestoPendingSync === 'function') {
+        window.markPresupuestoPendingSync(p);
+    }
     saveData();
     if (typeof window.sincronizarEstadoPresupuestoEnSupabase === 'function') {
-        window.sincronizarEstadoPresupuestoEnSupabase(p);
+        window.sincronizarEstadoPresupuestoEnSupabase(p).catch(e => console.warn(e));
     }
     showToast(`✅ Órdenes de Compra guardadas: MO: ${cleanMo || '-'} | MAT: ${cleanMat || '-'}`, 'success');
 
     if (typeof window.notificarAprobacionEquipo === 'function') {
-        window.notificarAprobacionEquipo(p, 'Aprobado con OC');
+        setTimeout(() => {
+            window.notificarAprobacionEquipo(p, 'Aprobado con OC').catch(e => console.warn(e));
+        }, 50);
     }
 
     if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
@@ -11173,6 +11190,12 @@ Ingrese el % acumulado facturado (Máx: ${String(maxPermitido).replace('.', ',')
 
 window.notificarAprobacionEquipo = async function(p, nuevoEstado, operadorOpt) {
     if (!p) return;
+    // Si el cambio de estado es por facturación (Facturado Parcial / Facturado Total), no enviar correo
+    const estLower = String(nuevoEstado || '').toLowerCase();
+    if (estLower.includes('facturad') || estLower.includes('factura')) {
+        console.log(`ℹ️ Alerta por email omitida para estado: "${nuevoEstado}" (envío de correos por facturación desactivado).`);
+        return;
+    }
 
     const escapeHtml = (str) => {
         return String(str || '')
@@ -11428,9 +11451,10 @@ window.notificarAprobacionEquipo = async function(p, nuevoEstado, operadorOpt) {
 
     targetUsers.forEach(u => {
         if (typeof addNotification === 'function') {
-            addNotification(u.id, notifMsg, p.id);
+            addNotification(u.id, notifMsg, p.id, true);
         }
     });
+    saveData();
 
     if (typeof renderNotifications === 'function') {
         renderNotifications();
@@ -11513,25 +11537,21 @@ window.notificarAprobacionEquipo = async function(p, nuevoEstado, operadorOpt) {
         </div>
     `;
 
-    // 15. Envío mediante el backend de correo
+    // 15. Envío mediante el backend de correo (asíncrono y no bloqueante)
     if (cleanEmails.length > 0 && typeof window.enviarEmailBackend === 'function') {
-        try {
-            const resp = await window.enviarEmailBackend({
-                to: cleanEmails,
-                subject: emailSubject,
-                html: emailHtml
-            });
-
+        window.enviarEmailBackend({
+            to: cleanEmails,
+            subject: emailSubject,
+            html: emailHtml
+        }).then(resp => {
             if (resp && resp.success) {
-                showToast(`📧 Alerta con detalle completo enviada a: ${cleanEmails.join(', ')}.`, 'info');
+                if (typeof showToast === 'function') showToast(`📧 Alerta enviada a: ${cleanEmails.join(', ')}.`, 'info');
             } else {
                 console.warn("Fallo al enviar alerta por email:", resp ? resp.error : 'Sin respuesta');
-                showToast(`⚠️ Aviso: No se pudo enviar el correo de alerta (${resp ? resp.error : 'Revisar servidor'}).`, 'warning');
             }
-        } catch(e) {
+        }).catch(e => {
             console.error("Error despachando correo de estado:", e);
-            showToast(`⚠️ Error al enviar email: ${e.message}`, 'error');
-        }
+        });
     }
 };
 
@@ -11548,6 +11568,24 @@ window.cambiarEstadoPresupuesto = async function(id, nuevoEstado) {
 
     const pTarget = appData.pedidos[orderIdx];
     const previousEst = pTarget.estado || 'Enviado sin OC';
+
+    // Si se pasa a 'Aprobado con OC' y aún no tiene número de OC cargado:
+    // Abrir de inmediato la ventana modal para solicitar la OC sin alterar el estado prematuramente ni saturar la interfaz.
+    if (nuevoEstado === 'Aprobado con OC') {
+        const hasExistingOc = Boolean(pTarget.meca_nro_oc || pTarget.nro_oc || pTarget.oc_mano_obra || pTarget.oc_materiales);
+        if (!hasExistingOc && typeof window.editarOrdenesDeCompra === 'function') {
+            const guardado = await window.editarOrdenesDeCompra(pTarget.id);
+            if (!guardado) {
+                // El usuario canceló la carga de OC: restaurar el selector al estado anterior sin modificar nada
+                const statusSelect = document.getElementById('modal-change-status-select');
+                if (statusSelect) statusSelect.value = previousEst;
+                if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
+                return;
+            }
+            // editarOrdenesDeCompra ya guardó estado, OC, sincronizó en Supabase y notificó
+            return;
+        }
+    }
 
     if (nuevoEstado === 'Rechazado' && !pTarget.motivo_rechazo) {
         let reason;
@@ -11604,18 +11642,13 @@ window.cambiarEstadoPresupuesto = async function(id, nuevoEstado) {
 
     pTarget.estado = nuevoEstado;
     pTarget.fecha_resolucion = new Date().toLocaleDateString('es-AR');
+    pTarget.ultimo_cambio_estado_fecha = new Date().toISOString();
 
+    // Blindaje anti-pérdida: marcar inmediatamente como pendiente de sincronización
+    if (typeof window.markPresupuestoPendingSync === 'function') {
+        window.markPresupuestoPendingSync(pTarget);
+    }
     saveData();
-    if (typeof window.sincronizarEstadoPresupuestoEnSupabase === 'function') {
-        window.sincronizarEstadoPresupuestoEnSupabase(pTarget);
-    }
-    const ocMsg = (pTarget.meca_nro_oc || pTarget.nro_oc) ? ` (OC: ${pTarget.meca_nro_oc || pTarget.nro_oc})` : '';
-    showToast(`Estado del Presupuesto actualizado a: "${nuevoEstado}"${ocMsg}`, 'success');
-
-    // Notificar por mail y sistema a las 5 personas del equipo
-    if (typeof window.notificarAprobacionEquipo === 'function') {
-        window.notificarAprobacionEquipo(pTarget, nuevoEstado);
-    }
 
     // Si la planilla está abierta, actualizar badge, selector y número de OC en el comprobante
     if (typeof pedidoActivo !== 'undefined' && pedidoActivo && String(pedidoActivo.id) === String(pTarget.id)) {
@@ -11649,11 +11682,19 @@ window.cambiarEstadoPresupuesto = async function(id, nuevoEstado) {
         window.renderFacturacionTable();
     }
 
-    if (nuevoEstado === 'Aprobado con OC') {
-        const hasExistingOc = Boolean(pTarget.meca_nro_oc || pTarget.nro_oc || pTarget.oc_mano_obra || pTarget.oc_materiales);
-        if (!hasExistingOc && typeof window.editarOrdenesDeCompra === 'function') {
-            await window.editarOrdenesDeCompra(pTarget.id);
-        }
+    const ocMsg = (pTarget.meca_nro_oc || pTarget.nro_oc) ? ` (OC: ${pTarget.meca_nro_oc || pTarget.nro_oc})` : '';
+    showToast(`Estado del Presupuesto actualizado a: "${nuevoEstado}"${ocMsg}`, 'success');
+
+    // Sincronizar en segundo plano de forma no bloqueante
+    if (typeof window.sincronizarEstadoPresupuestoEnSupabase === 'function') {
+        window.sincronizarEstadoPresupuestoEnSupabase(pTarget).catch(e => console.warn("Aviso sync Supabase:", e));
+    }
+
+    // Notificar por mail y sistema en segundo plano sin congelar la interfaz
+    if (typeof window.notificarAprobacionEquipo === 'function') {
+        setTimeout(() => {
+            window.notificarAprobacionEquipo(pTarget, nuevoEstado).catch(e => console.warn("Aviso notif mail:", e));
+        }, 50);
     }
 };
 
@@ -12123,7 +12164,8 @@ window.notificarEmailFacturacionAvance = function(p, avance) {
 
     const targetEmailList = Array.from(new Set([emailFacturacion, 'melanidaiana28@gmail.com', 'grandijuanluis@gmail.com', 'cotizaciones@sgmontajes.com.ar']));
 
-    if (typeof window.enviarEmailBackend === 'function') {
+    // ENVÍO DE EMAIL POR FACTURACIÓN / AVANCE DESACTIVADO A PEDIDO DEL USUARIO (no enviar más mails al facturar)
+    if (false && typeof window.enviarEmailBackend === 'function') {
         window.enviarEmailBackend({
             to: targetEmailList,
             subject: `🧾 SG MONTAJES — Alerta de Facturación Avance Obra (${avance.porcentaje}%) - Presupuesto #${p.id}`,
@@ -12248,14 +12290,20 @@ window.cambiarEstadoPresupuestoDirecto = async function(id, nuevoEstado) {
 
     p.estado = nuevoEstado;
     p.fecha_resolucion = new Date().toLocaleDateString('es-AR');
+    p.ultimo_cambio_estado_fecha = new Date().toISOString();
+    if (typeof window.markPresupuestoPendingSync === 'function') {
+        window.markPresupuestoPendingSync(p);
+    }
     saveData();
     if (typeof window.sincronizarEstadoPresupuestoEnSupabase === 'function') {
-        window.sincronizarEstadoPresupuestoEnSupabase(p);
+        window.sincronizarEstadoPresupuestoEnSupabase(p).catch(e => console.warn(e));
     }
     const ocMsg = (p.meca_nro_oc || p.nro_oc) ? ` (OC: ${p.meca_nro_oc || p.nro_oc})` : '';
     showToast(`Presupuesto #${p.id}: Estado actualizado a "${nuevoEstado}"${ocMsg}`, 'success');
     if (typeof window.notificarAprobacionEquipo === 'function') {
-        window.notificarAprobacionEquipo(p, nuevoEstado);
+        setTimeout(() => {
+            window.notificarAprobacionEquipo(p, nuevoEstado).catch(e => console.warn(e));
+        }, 50);
     }
     renderAssignmentsTable();
     if (typeof window.renderFacturacionTable === 'function') {
@@ -12312,13 +12360,19 @@ Si el cliente ya emitió Orden de Compra (OC), ingrese el número (opcional):`, 
         p.estado = 'Aprobado sin OC';
     }
     p.fecha_resolucion = new Date().toLocaleDateString('es-AR');
+    p.ultimo_cambio_estado_fecha = new Date().toISOString();
+    if (typeof window.markPresupuestoPendingSync === 'function') {
+        window.markPresupuestoPendingSync(p);
+    }
     saveData();
     if (typeof window.sincronizarEstadoPresupuestoEnSupabase === 'function') {
-        window.sincronizarEstadoPresupuestoEnSupabase(p);
+        window.sincronizarEstadoPresupuestoEnSupabase(p).catch(e => console.warn(e));
     }
     showToast(`✅ Presupuesto #${p.id} AUTORIZADO (${p.estado}).`, 'success');
     if (typeof window.notificarAprobacionEquipo === 'function') {
-        window.notificarAprobacionEquipo(p, p.estado);
+        setTimeout(() => {
+            window.notificarAprobacionEquipo(p, p.estado).catch(e => console.warn(e));
+        }, 50);
     }
     renderAssignmentsTable();
     if (typeof window.renderFacturacionTable === 'function') {
@@ -12406,13 +12460,19 @@ window.rechazarPedidoRapido = async function(id) {
     p.estado = 'Rechazado';
     p.motivo_rechazo = motivo.trim();
     p.fecha_resolucion = new Date().toLocaleDateString('es-AR');
+    p.ultimo_cambio_estado_fecha = new Date().toISOString();
+    if (typeof window.markPresupuestoPendingSync === 'function') {
+        window.markPresupuestoPendingSync(p);
+    }
     saveData();
     if (typeof window.sincronizarEstadoPresupuestoEnSupabase === 'function') {
-        window.sincronizarEstadoPresupuestoEnSupabase(p);
+        window.sincronizarEstadoPresupuestoEnSupabase(p).catch(e => console.warn(e));
     }
     showToast(`❌ Presupuesto #${p.id} fue RECHAZADO.`, 'danger');
     if (typeof window.notificarAprobacionEquipo === 'function') {
-        window.notificarAprobacionEquipo(p, 'Rechazado');
+        setTimeout(() => {
+            window.notificarAprobacionEquipo(p, 'Rechazado').catch(e => console.warn(e));
+        }, 50);
     }
     renderAssignmentsTable();
 };
@@ -13868,15 +13928,7 @@ window.guardarModificacionesPedido = async function() {
     }
 
     saveData();
-    if (typeof window.guardarPresupuestoEnSupabase === 'function') {
-        try {
-            await window.guardarPresupuestoEnSupabase(realOrder);
-        } catch(errSup) {
-            console.error("Error al guardar presupuesto en Supabase:", errSup);
-        }
-    }
     pedidoEdicionTemp = null;
-
     showToast(`Presupuesto ${pedidoActivo.id} modificado y actualizado con éxito.`, 'success');
     closeModal();
 
@@ -13888,6 +13940,13 @@ window.guardarModificacionesPedido = async function() {
             verDetallePedido(realOrder.id);
         }
     }, 120);
+
+    // Sincronización en segundo plano con Supabase para evitar congelamiento de la interfaz
+    if (typeof window.guardarPresupuestoEnSupabase === 'function') {
+        window.guardarPresupuestoEnSupabase(realOrder).catch(errSup => {
+            console.error("Error en segundo plano al guardar presupuesto en Supabase:", errSup);
+        });
+    }
 };
 
 let productoSeleccionadoEdicion = null;
@@ -18864,6 +18923,27 @@ window.eliminarPresupuestoIndividual = async function(id) {
         localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appData));
     } catch(e) {}
 
+    // Limpiar de pendientes de sincronización y cachés para evitar que resucite
+    if (typeof window.clearPresupuestoPendingSync === 'function') {
+        window.clearPresupuestoPendingSync(id);
+    }
+    try {
+        const rawItems = localStorage.getItem('PRESUPUESTOS_ITEMS_CACHE_V4');
+        if (rawItems) {
+            const cache = JSON.parse(rawItems);
+            delete cache[String(id).trim()];
+            localStorage.setItem('PRESUPUESTOS_ITEMS_CACHE_V4', JSON.stringify(cache));
+        }
+    } catch(e) {}
+    try {
+        const rawFact = localStorage.getItem('PRESUPUESTOS_FACTURACION_CACHE_V1');
+        if (rawFact) {
+            const cache = JSON.parse(rawFact);
+            delete cache[String(id).trim()];
+            localStorage.setItem('PRESUPUESTOS_FACTURACION_CACHE_V1', JSON.stringify(cache));
+        }
+    } catch(e) {}
+
     // 2. Eliminar en Supabase de forma relacional y segura
     const client = getDbClient();
     if (client) {
@@ -20724,43 +20804,8 @@ window.enviarEmailBackend = async function({ to, subject, html, text, reply_to, 
             }]);
 
             if (!qErr) {
-                console.log("⏳ Email encolado en Supabase (cola_emails):", mailId, ". Verificando entrega...");
-
-                // Esperar a que el worker procese el correo (hasta 18 segundos)
-                let pollAttempts = 0;
-                while (pollAttempts < 12) {
-                    await new Promise(r => setTimeout(r, 1500));
-                    pollAttempts++;
-                    try {
-                        const { data: qData, error: chkErr } = await client.from('cola_emails').select('estado, error_mensaje').eq('id', mailId).maybeSingle();
-                        if (!chkErr && qData) {
-                            if (qData.estado === 'enviado') {
-                                console.log("✅ Email despachado exitosamente por worker cloud:", mailId);
-                                try {
-                                    client.from('notificaciones').insert({
-                                        id: String(Date.now()),
-                                        tipo: 'email_despachado',
-                                        titulo: `Cotización enviada a ${toArr.join(', ')}`,
-                                        mensaje: subject,
-                                        leida: false,
-                                        fecha: new Date().toISOString()
-                                    }).then(() => {});
-                                } catch(nErr) {}
-                                return { success: true, via: 'queue', id: mailId };
-                            } else if (qData.estado === 'error') {
-                                console.warn("❌ El worker de correos reportó un error al despachar:", qData.error_mensaje);
-                                lastError = `Servidor de correo: ${qData.error_mensaje || 'No se pudo conectar al servidor SMTP'}`;
-                                break;
-                            }
-                        }
-                    } catch(pollE) {}
-                }
-
-                // Si no arrojó error explícito y sigue pendiente tras el polling, el worker lo procesará en segundo plano
-                if (!lastError) {
-                    console.log("⏳ El correo continúa encolado y en procesamiento por el worker:", mailId);
-                    return { success: true, via: 'queue', id: mailId };
-                }
+                console.log("✅ Email encolado exitosamente en Supabase (cola_emails):", mailId);
+                return { success: true, via: 'queue', id: mailId };
             } else {
                 console.error("Error al insertar en cola_emails de Supabase:", qErr);
                 lastError = qErr.message || (typeof qErr === 'object' ? JSON.stringify(qErr) : String(qErr));
@@ -20778,17 +20823,20 @@ window.enviarEmailBackend = async function({ to, subject, html, text, reply_to, 
     const endpoints = [];
     if (customBackend) endpoints.push(`${customBackend.replace(/\/+$/, '')}/api/send-email`);
 
-    // Endpoints locales y cloud relay
-    endpoints.push(
-        'http://localhost:8000/api/send-email',
-        'http://127.0.0.1:8000/api/send-email',
-        'https://sg-presupuestos.onrender.com/api/send-email'
-    );
+    // Endpoints locales y cloud relay (solo localhost si no estamos en https para evitar bloqueo Mixed Content)
+    const isHttps = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:');
+    if (!isHttps) {
+        endpoints.push(
+            'http://localhost:8000/api/send-email',
+            'http://127.0.0.1:8000/api/send-email'
+        );
+    }
+    endpoints.push('https://sg-presupuestos.onrender.com/api/send-email');
 
     for (const endpoint of endpoints) {
         try {
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 35000);
+            const timeoutId = setTimeout(() => controller.abort(), 2500);
             const resp = await fetch(endpoint, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -25424,6 +25472,23 @@ window.confirmarNuevoItemTarifario = function() {
             is_custom: true
         };
 
+        // Guardar ítem personalizado localmente y asegurar que no esté en lista negra
+        try {
+            let deletedList = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
+            if (Array.isArray(deletedList)) {
+                deletedList = deletedList.filter(c => String(c).toUpperCase().trim() !== nextCode.toUpperCase().trim());
+                localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedList));
+            }
+        } catch(e) {}
+        try {
+            let customItems = JSON.parse(localStorage.getItem('PRESUPUESTO_CUSTOM_ITEMS') || '[]');
+            if (!Array.isArray(customItems)) customItems = [];
+            const exIdx = customItems.findIndex(ci => ci && ci.codigo === nextCode);
+            if (exIdx >= 0) customItems[exIdx] = newItem;
+            else customItems.push(newItem);
+            localStorage.setItem('PRESUPUESTO_CUSTOM_ITEMS', JSON.stringify(customItems));
+        } catch(e) {}
+
         // Agregar al catálogo activo en memoria sin duplicar referencias ni variantes redundantes
         try {
             const uniqueCatalogs = Array.from(new Set([
@@ -25493,6 +25558,11 @@ window.confirmarNuevoItemTarifario = function() {
                 });
             }
         }
+
+        if (typeof pedidoActivo !== 'undefined' && pedidoActivo && Array.isArray(pedidoItems)) {
+            pedidoActivo.items = pedidoItems;
+        }
+        try { saveData(); } catch(e) {}
 
         // Determinar la pestaña de destino exacta según subrubro
         const normSub = String(subrubro || '').toLowerCase();
@@ -25677,102 +25747,49 @@ window.confirmarNuevoItemTarifario = function() {
 
 
 window.deleteStockItem = function(codigo) {
-    if (typeof window.isItemBase === 'function' && window.isItemBase(codigo)) {
-        if (typeof showToast === 'function') {
-            showToast('Los artículos base están protegidos y no pueden ser eliminados.', 'warning');
-        } else {
-            alert('Los artículos base están protegidos y no pueden ser eliminados.');
-        }
-        return;
+    if (typeof window.eliminarItemDelTarifario === 'function') {
+        window.eliminarItemDelTarifario(codigo);
     }
-    if (!confirm('¿Seguro que deseas eliminar el artículo ' + codigo + '?')) return;
-
-    // Attempt to remove from all arrays
-    if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') {
-        const iE = PRESUPUESTO_ELECTRICO_STOCK.findIndex(x => x.codigo === codigo);
-        if (iE !== -1) PRESUPUESTO_ELECTRICO_STOCK.splice(iE, 1);
-    }
-    if (typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined') {
-        const iM = PRESUPUESTO_MECANICO_STOCK.findIndex(x => x.codigo === codigo);
-        if (iM !== -1) PRESUPUESTO_MECANICO_STOCK.splice(iM, 1);
-    }
-    if (typeof stockDB !== 'undefined') {
-        const iDB = stockDB.findIndex(x => x.codigo === codigo);
-        if (iDB !== -1) stockDB.splice(iDB, 1);
-    }
-
-    renderStockTable();
 };
 
 
 window.eliminarItemDelTarifario = function(code) {
-    if (typeof window.isItemBase === 'function' && window.isItemBase(code)) {
-        if (typeof showToast === 'function') {
-            showToast('Los ítems base del tarifario están protegidos y no pueden ser eliminados.', 'warning');
-        }
-        return;
-    }
-    if (!confirm('¿Seguro que desea eliminar el ítem nuevo ' + code + ' del tarifario?')) return;
+    if (!code) return;
+    const cleanCode = String(code).trim().toUpperCase();
+    if (!confirm('¿Seguro que desea eliminar el ítem ' + cleanCode + ' del tarifario?')) return;
 
-    // 1. Eliminar visualmente del DOM en el acto (feedback instantáneo en pantalla)
-    document.querySelectorAll(`.meca-excel-input[data-code="${code}"]`).forEach(el => {
-        const tr = el.closest('tr');
-        if (tr) tr.remove();
-    });
-    document.querySelectorAll(`tr:has([data-code="${code}"])`).forEach(tr => tr.remove());
-
-    // 2. Eliminar de todas las colecciones en memoria
-    if (typeof window.presupuestoMecanicoDB !== 'undefined' && Array.isArray(window.presupuestoMecanicoDB)) {
-        window.presupuestoMecanicoDB = window.presupuestoMecanicoDB.filter(i => i.codigo !== code);
-    }
-    if (typeof window.presupuestosCatalogDB !== 'undefined' && Array.isArray(window.presupuestosCatalogDB)) {
-        window.presupuestosCatalogDB = window.presupuestosCatalogDB.filter(i => i.codigo !== code);
-    }
-    if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_ELECTRICO_STOCK) && !window.isItemBase(code)) {
-        const idxE = PRESUPUESTO_ELECTRICO_STOCK.findIndex(i => i && i.codigo === code);
-        if (idxE !== -1) PRESUPUESTO_ELECTRICO_STOCK.splice(idxE, 1);
-    }
-    if (typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_MECANICO_STOCK) && !window.isItemBase(code)) {
-        const idxM = PRESUPUESTO_MECANICO_STOCK.findIndex(i => i && i.codigo === code);
-        if (idxM !== -1) PRESUPUESTO_MECANICO_STOCK.splice(idxM, 1);
-    }
-    if (typeof stockDB !== 'undefined' && Array.isArray(stockDB) && !window.isItemBase(code)) {
-        window.stockDB = stockDB.filter(i => i.codigo !== code);
+    // 1. Purga universal completa en memoria, DOM y localStorage
+    if (typeof window.purgeItemEverywhere === 'function') {
+        window.purgeItemEverywhere(cleanCode);
     }
 
-    // 3. Eliminar de pedidoItems si estaba seleccionado
-    if (typeof pedidoItems !== 'undefined') {
-        pedidoItems = pedidoItems.filter(i => i.codigo !== code);
-    }
-
-    // 4. Limpiar precio personalizado si existía
+    // 2. Limpiar precio personalizado si existía
     if (typeof removeCustomItemPrice === 'function') {
         removeCustomItemPrice(code);
+        removeCustomItemPrice(cleanCode);
     }
 
-    // 4.1. Persistir código en lista negra de eliminados solo si es ítem custom (nunca código oficial base)
+    // 3. Sincronizar eliminación en Supabase (Eliminación física + estado ELIMINADOS de respaldo)
     try {
-        let deletedList = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
-        if (!deletedList.includes(code) && !window.isItemBase(code)) {
-            deletedList.push(code);
-            localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedList));
-        }
-    } catch(e) {}
-
-    // 6. Sincronizar eliminación en Supabase (borrando base y variantes por planta)
-    try {
-        const dbClient = (typeof getDbClient === 'function') ? getDbClient() : null;
+        const dbClient = (typeof getDbClient === 'function') ? getDbClient() : (typeof client !== 'undefined' ? client : null);
         if (dbClient) {
-            dbClient.from('tarifario').delete().or(`codigo.eq.${code},id.eq.${code},id.like.${code}_%`).then(function(delRes) {
-                if (delRes && delRes.error) console.warn("Aviso al eliminar de tarifario en Supabase:", delRes.error);
-                else console.log("☁️ Supabase: Ítem", code, "eliminado de la tabla tarifario.");
-            }).catch(function() {});
+            dbClient.from('tarifario').delete().or(`codigo.eq.${cleanCode},id.eq.${cleanCode},id.like.${cleanCode}_%`).then(function(delRes) {
+                if (delRes && delRes.error) {
+                    console.warn("Aviso al eliminar físicamente de tarifario Supabase:", delRes.error);
+                    dbClient.from('tarifario').update({ estado: 'ELIMINADOS' }).or(`codigo.eq.${cleanCode},id.eq.${cleanCode},id.like.${cleanCode}_%`).catch(function() {});
+                } else {
+                    console.log("☁️ Supabase: Ítem", cleanCode, "eliminado físicamente de la tabla tarifario.");
+                }
+            }).catch(function(err) {
+                console.warn("Error en delete de Supabase:", err);
+                dbClient.from('tarifario').update({ estado: 'ELIMINADOS' }).or(`codigo.eq.${cleanCode},id.eq.${cleanCode},id.like.${cleanCode}_%`).catch(function() {});
+            });
         }
     } catch(delErr) {
         console.warn("Error eliminando ítem en Supabase:", delErr);
     }
 
-    // 7. Re-render INMEDIATO en la interfaz (Mecánico y Eléctrico)
+    // 4. Re-render INMEDIATO en la interfaz (Mecánico y Eléctrico)
     if (typeof window.renderMecanicoExcelGrid === 'function') {
         window.renderMecanicoExcelGrid();
     }
@@ -25782,8 +25799,11 @@ window.eliminarItemDelTarifario = function(code) {
     if (typeof window.actualizarTablaItemsRequerimiento === 'function') {
         window.actualizarTablaItemsRequerimiento();
     }
+    if (typeof renderStockTable === 'function') {
+        renderStockTable();
+    }
     if (typeof showToast === 'function') {
-        showToast('Ítem ' + code + ' eliminado del tarifario', 'info');
+        showToast('Ítem ' + cleanCode + ' eliminado permanentemente del tarifario', 'info');
     }
 };
 
@@ -25867,7 +25887,7 @@ window.recalcularPreciosPorPlanta = function() {
 // versiones y datos automáticamente, incluso si nunca recargan la página.
 // ====================================================================
 
-window.CURRENT_APP_VERSION = '566';
+window.CURRENT_APP_VERSION = '570';
 window.PAGE_LOADED_AT = Date.now();
 window._lastAppUpdateTs = new Date().toISOString();
 window._updateBannerDismissedUntil = 0;
