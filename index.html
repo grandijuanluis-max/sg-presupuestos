@@ -837,9 +837,18 @@
                                 <label id="lbl-meca-planta" style="font-size: 12px; font-style: italic; font-weight: 700; color: rgba(255,255,255,0.75);">v. <u>Planta / Sector:</u></label>
                                 <div style="position: relative; width: 100%;">
                                     <select id="req-meca-planta" style="width: 100%; box-sizing: border-box; background: #0f172a; color: #ffffff; border: 1.5px solid rgba(234, 179, 8, 0.35); border-radius: 6px; padding: 8px 45px 8px 12px; font-size: 13px; font-weight: 700; cursor: pointer; appearance: none; -webkit-appearance: none;" onchange="if(typeof window.recalcularPreciosPorPlanta === 'function') window.recalcularPreciosPorPlanta()" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('req-meca-fecha-inicio')?.focus();}">
-                                        <option value="PPA" style="background: #0f172a; color: #ffffff;">PPA</option>
                                         <option value="APS" style="background: #0f172a; color: #ffffff;" selected>APS</option>
                                         <option value="APG" style="background: #0f172a; color: #ffffff;">APG</option>
+                                        <option value="PPA" style="background: #0f172a; color: #ffffff;">PPA</option>
+                                        <option value="LA NUEVA VICENTIN" style="background: #0f172a; color: #ffffff;">LA NUEVA VICENTIN</option>
+                                        <option value="PGSM" style="background: #0f172a; color: #ffffff;">PGSM</option>
+                                        <option value="DINALE" style="background: #0f172a; color: #ffffff;">DINALE</option>
+                                        <option value="T6" style="background: #0f172a; color: #ffffff;">T6</option>
+                                        <option value="TIMBUES" style="background: #0f172a; color: #ffffff;">TIMBUES</option>
+                                        <option value="AMERICA" style="background: #0f172a; color: #ffffff;">AMERICA</option>
+                                        <option value="SG MONTAJES" style="background: #0f172a; color: #ffffff;">SG MONTAJES</option>
+                                        <option value="NUEVA VICENTIN ARGENTINA" style="background: #0f172a; color: #ffffff;">NUEVA VICENTIN ARGENTINA</option>
+                                        <option value="KRK DREYFUS" style="background: #0f172a; color: #ffffff;">KRK DREYFUS</option>
                                     </select>
                                     <button id="btn-gestionar-plantas" type="button" onclick="gestionarPlantasABM()" style="position: absolute; right: 0; top: 0; bottom: 0; background: rgba(16, 185, 129, 0.15); color: #10b981; border: 1.5px solid rgba(234, 179, 8, 0.35); border-left: 1.5px solid rgba(234, 179, 8, 0.35); border-radius: 0 6px 6px 0; padding: 0 12px; font-size: 14px; cursor: pointer; transition: all 0.2s;" title="Gestionar Plantas (ABM)">
                                         <i class="fas fa-cog"></i>
@@ -3167,9 +3176,8 @@
     
     <!-- Script principal de lógica de negocio -->
     <script>
-        // Limpieza de claves obsoletas y sincronización limpia desde Supabase
+        // Sincronización limpia desde Supabase
         try {
-            localStorage.removeItem('sg_plantas');
             const cleanSupabaseSync = localStorage.getItem('sg_force_clean_remote_sync_v3');
             if (!cleanSupabaseSync) {
                 localStorage.removeItem('solicitudes_pedidos_local_state');
@@ -3177,7 +3185,7 @@
             }
         } catch(e) {}
     </script>
-    <script src="app.js?v=580"></script>
+    <script src="app.js?v=581"></script>
 
     <!-- Sistema de Presencia, Grupos y Chat Interno en Tiempo Real -->
     <script src="chat_system.js?v=11"></script>

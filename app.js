@@ -41,20 +41,41 @@ window.findPedidoIndex = function(id) {
 };
 
 // --- ESTADO INICIAL Y ALMACENAMIENTO (SUPABASE DIRECT SYNC) ---
-console.warn('✅✅✅ APP.JS v580 - FUENTE DE DATOS EXCLUSIVA: SUPABASE ✅✅✅');
+console.warn('✅✅✅ APP.JS v581 - FUENTE DE DATOS EXCLUSIVA: SUPABASE ✅✅✅');
 try {
     localStorage.removeItem('PRESUPUESTOS_ITEMS_CACHE_V3');
 } catch(e) {}
 const LOCAL_STATE_KEY = 'solicitudes_pedidos_local_state';
 
+// Plantas oficiales por defecto y reglas de mapeo tarifario inmediato
+window.DEFAULT_OFFICIAL_PLANTAS = [
+    'APS', 'APG', 'PPA', 'LA NUEVA VICENTIN', 'PGSM', 'DINALE', 'T6', 'TIMBUES', 'AMERICA', 'SG MONTAJES', 'NUEVA VICENTIN ARGENTINA', 'KRK DREYFUS'
+];
+window.DEFAULT_PLANTAS_RULES = {
+    'APS': 'APS',
+    'APG': 'APG',
+    'PPA': 'APS',
+    'LA NUEVA VICENTIN': 'APS',
+    'PGSM': 'APS',
+    'DINALE': 'APS',
+    'T6': 'APS',
+    'TIMBUES': 'APS',
+    'AMERICA': 'APS',
+    'SG MONTAJES': 'APS',
+    'NUEVA VICENTIN ARGENTINA': 'APS',
+    'KRK DREYFUS': 'APS'
+};
+
 // --- PROTECCIÓN Y CÓDIGOS OFICIALES BASE DEL TARIFARIO ---
+// En Eléctrico, los ítems base oficiales de Cargill son EXCLUSIVAMENTE la Mano de Obra (ELE-028 a ELE-060).
+// Los materiales ELE-001 a ELE-027 fueron dados de baja en Supabase y no deben forzarse como base.
 window.OFFICIAL_BASE_MECANICO_CODES = new Set(
     Array.from({ length: 64 }, (_, i) => `MEC-${String(i + 1).padStart(3, '0')}`)
 );
 window.BASE_MECANICO_CODES = window.OFFICIAL_BASE_MECANICO_CODES;
 
 window.OFFICIAL_BASE_ELECTRICO_CODES = new Set(
-    Array.from({ length: 60 }, (_, i) => `ELE-${String(i + 1).padStart(3, '0')}`)
+    Array.from({ length: 33 }, (_, i) => `ELE-${String(i + 28).padStart(3, '0')}`)
 );
 window.BASE_ELECTRICO_CODES = window.OFFICIAL_BASE_ELECTRICO_CODES;
 
@@ -79,15 +100,27 @@ window.isItemCustom = function(itemOrCode) {
 window.isMecanicoItemBase = window.isItemBase;
 window.isMecanicoItemCustom = window.isItemCustom;
 
-// Limpieza preventiva inmediata: Purga cualquier código base oficial que haya quedado erróneamente en PRESUPUESTO_DELETED_STOCK
+// Limpieza preventiva inmediata: Purga materiales obsoletos ELE-001..ELE-027 y sanea PRESUPUESTO_DELETED_STOCK
 try {
+    const deprecatedEleSet = new Set(Array.from({ length: 27 }, (_, i) => `ELE-${String(i + 1).padStart(3, '0')}`));
     let deletedStockInit = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
-    if (Array.isArray(deletedStockInit) && deletedStockInit.length > 0) {
-        const cleanedInit = deletedStockInit.filter(c => !window.isItemBase(c));
-        if (cleanedInit.length !== deletedStockInit.length) {
-            localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(cleanedInit));
-            console.log('🛡️ PRESUPUESTO_DELETED_STOCK saneado en inicio:', cleanedInit.length, 'ítems custom eliminados.');
+    if (Array.isArray(deletedStockInit)) {
+        deletedStockInit = deletedStockInit.filter(c => !window.isItemBase(c));
+        deprecatedEleSet.forEach(c => {
+            if (!deletedStockInit.includes(c)) deletedStockInit.push(c);
+        });
+        localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedStockInit));
+    }
+    let customItemsInit = JSON.parse(localStorage.getItem('PRESUPUESTO_CUSTOM_ITEMS') || '[]');
+    if (Array.isArray(customItemsInit) && customItemsInit.length > 0) {
+        const filteredCI = customItemsInit.filter(ci => !ci || !deprecatedEleSet.has(String(ci.codigo).trim().toUpperCase()));
+        if (filteredCI.length !== customItemsInit.length) {
+            localStorage.setItem('PRESUPUESTO_CUSTOM_ITEMS', JSON.stringify(filteredCI));
         }
+    }
+    // Saneamiento en presupuestosCatalogDB si ya tuviese datos
+    if (typeof window.presupuestosCatalogDB !== 'undefined' && Array.isArray(window.presupuestosCatalogDB)) {
+        window.presupuestosCatalogDB = window.presupuestosCatalogDB.filter(x => !x || !deprecatedEleSet.has(String(x.codigo).trim().toUpperCase()));
     }
 } catch(eInitDelStock) {}
 
@@ -1797,8 +1830,12 @@ function initSupabaseSync(callback) {
 
             const validCodes = new Set(Object.keys(dbByCode).map(k => String(k).trim().toUpperCase()));
 
-            // Blindar deletedStock: solo ítems custom pueden estar eliminados, nunca ítems base oficiales de Cargill
+            // Blindar deletedStock: solo ítems custom pueden estar eliminados, nunca ítems base oficiales de Cargill (ELE-028..060 y MEC-001..064)
             deletedStock = Array.from(new Set(deletedStock.filter(c => !window.isItemBase(c)).map(c => String(c).trim().toUpperCase())));
+            const deprecatedEleSet = new Set(Array.from({ length: 27 }, (_, i) => `ELE-${String(i + 1).padStart(3, '0')}`));
+            deprecatedEleSet.forEach(c => {
+                if (!validCodes.has(c) && !deletedStock.includes(c)) deletedStock.push(c);
+            });
             try { localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedStock)); } catch(e) {}
 
             // Purgar stockDB in situ (los ítems base se conservan siempre)
@@ -1809,17 +1846,18 @@ function initSupabaseSync(callback) {
             try {
                 let customItems = JSON.parse(localStorage.getItem('PRESUPUESTO_CUSTOM_ITEMS') || '[]');
                 if (Array.isArray(customItems)) {
-                    customItems = customItems.filter(ci => ci && validCodes.has(String(ci.codigo).trim().toUpperCase()) && !deletedStock.includes(String(ci.codigo).trim().toUpperCase()));
+                    customItems = customItems.filter(ci => ci && validCodes.has(String(ci.codigo).trim().toUpperCase()) && !deletedStock.includes(String(ci.codigo).trim().toUpperCase()) && !deprecatedEleSet.has(String(ci.codigo).trim().toUpperCase()));
                     localStorage.setItem('PRESUPUESTO_CUSTOM_ITEMS', JSON.stringify(customItems));
                 }
             } catch(e) {}
 
-            // Reconstruir catálogo Eléctrico (los ítems base oficiales ELE-001..060 se conservan SIEMPRE)
+            // Reconstruir catálogo Eléctrico (los ítems base oficiales ELE-028..060 se conservan SIEMPRE)
             if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') {
                 const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1450;
                 window.presupuestosCatalogDB = PRESUPUESTO_ELECTRICO_STOCK
                     .filter(baseItem => {
                         const c = String(baseItem.codigo || '').trim().toUpperCase();
+                        if (deprecatedEleSet.has(c) && !validCodes.has(c)) return false;
                         if (typeof window.isItemBase === 'function' && window.isItemBase(c)) return true;
                         if (deletedStock.includes(baseItem.codigo) || deletedStock.includes(c)) return false;
                         return true;
@@ -4937,11 +4975,11 @@ function evaluarCreditoCliente(client, newAmount = 0.0) {
 // --- INICIALIZACIÓN DE VISTAS ---
 
 // 1. INGRESO DE PEDIDOS
-let depositoSeleccionado = null;
-let transporteSeleccionado = null;
-let pedidoItems = [];
-let productoSeleccionado = null;
-let condicionSeleccionada = null;
+var depositoSeleccionado = null;
+var transporteSeleccionado = null;
+var pedidoItems = [];
+var productoSeleccionado = null;
+var condicionSeleccionada = null;
 
 function seleccionarCondicion(cond) {
     const default30 = (typeof condicionesDB !== 'undefined' && Array.isArray(condicionesDB) && condicionesDB.length > 0)
@@ -5827,276 +5865,6 @@ window.saveCustomItemPrice = function(codigo, price, originalSubrubro = null, or
 };
 
 const PRESUPUESTO_ELECTRICO_STOCK = [
-  {
-    "codigo": "ELE-001",
-    "detalle": "CAJA ALUMINIO 200X200X100",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-002",
-    "detalle": "CAJA ALUMINIO 300X300X100",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-003",
-    "detalle": "CONDULET ( L ) 1\" 1/2",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-004",
-    "detalle": "CONDULET DE PASO 1\"1/2",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-005",
-    "detalle": "UNION DOBLE 1\" 1/2",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-006",
-    "detalle": "CUPLAS 1\" 1/2",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-007",
-    "detalle": "GRAMPAS U-BOLT 1\" 1/2",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-008",
-    "detalle": "FLEXIBLE ZOLODA 1\" 1/2",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "mts",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-009",
-    "detalle": "CONECTOR ZOLODA CON TUERCA 1\" 1/2",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-010",
-    "detalle": "CAÑO ACERO GALVANIZADO SEMIPESADO 1\" 1/2",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-011",
-    "detalle": "CINTA PROTECCION SE CAÑOS POLIGUARD",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-012",
-    "detalle": "BARRA UPN 80 MM X 6 MTS",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-013",
-    "detalle": "BARRA ANGULO 1\" 1/2 X 3,16 X 6 MTS",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-014",
-    "detalle": "LLAVE SELECTORA 0.1.2",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-015",
-    "detalle": "CABLE 485",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "mts",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-016",
-    "detalle": "CABLE SINTENAX 7X1,5 MM",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "mts",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-017",
-    "detalle": "CABLE SINTENAX 3X1,5 MM",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "mts",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-018",
-    "detalle": "CABLE SINTENAX 3X2,5 MM",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "mts",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-019",
-    "detalle": "BROCA 10 MM",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-020",
-    "detalle": "BULON 1/4X1\"1/2CON DOBLE ARANDELA PLANA + TUERCA",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-021",
-    "detalle": "BULON 5/16X 1\"1/2 CON DOBLE ARANDELA PLANA Y TUERCA",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-022",
-    "detalle": "PINTURA AMARILLA",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "LTS",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-023",
-    "detalle": "PINTURA NEGRO",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "LTS",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-024",
-    "detalle": "CINTA REFLECTIVA ROJO/NEGRO ADHESIVA",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "mts",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-025",
-    "detalle": "TUERCA 1\" 1/2 PARA CAÑOS",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-026",
-    "detalle": "BOQUILLA 1\" 1/2 ALUMINIO",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
-  {
-    "codigo": "ELE-027",
-    "detalle": "RIEL DIN",
-    "rubro": "Eléctrico",
-    "subrubro": "Materiales y Equipos",
-    "udm": "c/u",
-    "precio": 0.0,
-    "stock": 999.0,
-    "estado": "ACTIVOS"
-  },
   {
     "codigo": "ELE-038",
     "detalle": "Técnico en Seguridad",
@@ -7093,7 +6861,7 @@ window.OFFICIAL_BASE_MECANICO_CODES = new Set(
 window.BASE_MECANICO_CODES = window.OFFICIAL_BASE_MECANICO_CODES;
 
 window.OFFICIAL_BASE_ELECTRICO_CODES = new Set(
-    Array.from({ length: 60 }, (_, i) => `ELE-${String(i + 1).padStart(3, '0')}`)
+    Array.from({ length: 33 }, (_, i) => `ELE-${String(i + 28).padStart(3, '0')}`)
 );
 window.BASE_ELECTRICO_CODES = window.OFFICIAL_BASE_ELECTRICO_CODES;
 
@@ -24407,22 +24175,26 @@ window.revivirPedido = function(id) {
    GESTOR Y ABM DE PLANTAS ("Alta de Planta")
    ========================================== */
 window.getPlantas = function() {
+    let candidate = [];
     if (window.appData && Array.isArray(window.appData.plantas) && window.appData.plantas.length > 0) {
-        return window.appData.plantas;
-    }
-    try {
-        const stored = localStorage.getItem('sg_plantas');
-        if (stored) {
-            const parsed = JSON.parse(stored);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-                if (window.appData) window.appData.plantas = parsed;
-                return parsed;
+        candidate = window.appData.plantas;
+    } else {
+        try {
+            const stored = localStorage.getItem('sg_plantas');
+            if (stored) {
+                const parsed = JSON.parse(stored);
+                if (Array.isArray(parsed) && parsed.length > 0) {
+                    candidate = parsed;
+                }
             }
-        }
-    } catch(e) {}
-    const defaultPlantas = ['APS', 'APG', 'PPA'];
-    if (window.appData) window.appData.plantas = defaultPlantas;
-    return defaultPlantas;
+        } catch(e) {}
+    }
+    const defaultList = (window.DEFAULT_OFFICIAL_PLANTAS && Array.isArray(window.DEFAULT_OFFICIAL_PLANTAS))
+        ? window.DEFAULT_OFFICIAL_PLANTAS
+        : ['APS', 'APG', 'PPA', 'LA NUEVA VICENTIN', 'PGSM', 'DINALE', 'T6', 'TIMBUES', 'AMERICA', 'SG MONTAJES', 'NUEVA VICENTIN ARGENTINA', 'KRK DREYFUS'];
+    const merged = Array.from(new Set([...candidate, ...defaultList])).filter(Boolean);
+    if (window.appData) window.appData.plantas = merged;
+    return merged;
 };
 
 window.savePlantas = function(plantasArr) {
@@ -24432,11 +24204,12 @@ window.savePlantas = function(plantasArr) {
     } catch(e) {}
 
     // Save to supabase as well if client exists
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    const client = (typeof getDbClient === 'function') ? getDbClient() : (window.supabaseDb || (typeof supabaseClient !== 'undefined' ? supabaseClient : null));
+    if (client) {
         // Attempt to sync to supabase
-        const rules = (window.appData && window.appData.plantasRules) ? window.appData.plantasRules : {};
+        const rules = (window.appData && window.appData.plantasRules) ? window.appData.plantasRules : (window.DEFAULT_PLANTAS_RULES || {});
         const payload = plantasArr.map(p => ({ nombre: p, usa_lista_de: rules[p] || p }));
-        supabaseClient.from('plantas').upsert(payload, { onConflict: 'nombre' }).then(res => {
+        client.from('plantas').upsert(payload, { onConflict: 'nombre' }).then(res => {
             if (res.error) {
                 console.warn("Supabase plantas sync error:", res.error);
                 alert("Error guardando todas las plantas en Supabase: " + res.error.message);
@@ -24453,51 +24226,48 @@ window.savePlantas = function(plantasArr) {
 };
 
 window.fetchPlantasFromSupabase = async function() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-        try {
-            const { data, error } = await supabaseClient.from('plantas').select('nombre, usa_lista_de');
-            if (error) {
-                console.warn('Error fetching plantas from Supabase:', error);
-                alert('No se pudo conectar a la tabla Plantas en Supabase: ' + error.message);
-                return;
-            }
-            if (data) {
-                // Mapear reglas de listas de precios de Supabase
-                if (!window.appData) window.appData = {};
-                if (!window.appData.plantasRules) window.appData.plantasRules = {};
-
-                data.forEach(r => {
-                    if (r.nombre && r.usa_lista_de) {
-                        window.appData.plantasRules[r.nombre.trim().toUpperCase()] = r.usa_lista_de.trim().toUpperCase();
-                    }
-                });
-
-                let supabasePlantas = data.map(r => r.nombre.trim().toUpperCase()).filter(n => n !== '');
-
-                // Traer también las locales por si falló el guardado en la nube
-                let localPlantas = [];
-                try {
-                    const stored = localStorage.getItem('sg_plantas');
-                    if (stored) localPlantas = JSON.parse(stored);
-                } catch(e) {}
-
-                // Fusionar listas
-                let merged = [...new Set([...supabasePlantas, ...localPlantas, 'APS', 'APG', 'PPA'])];
-
-                if (window.appData) window.appData.plantas = merged;
-                localStorage.setItem('sg_plantas', JSON.stringify(merged));
-
-                // Intentar resincronizar la base de datos si estaba vacía
-                if (supabasePlantas.length < merged.length) {
-                    const payload = merged.map(p => ({ nombre: p, usa_lista_de: window.appData.plantasRules[p] || p }));
-                    Promise.resolve(supabaseClient.from('plantas').upsert(payload, { onConflict: 'nombre' })).catch(()=>{});
-                }
-
-                window.actualizarSelectsPlantas();
-            }
-        } catch(e) {
-            console.warn('Exception fetching plantas:', e);
+    const client = (typeof getDbClient === 'function') ? getDbClient() : (window.supabaseDb || (typeof supabaseClient !== 'undefined' ? supabaseClient : null));
+    try {
+        let data = null;
+        if (client) {
+            const res = await client.from('plantas').select('nombre, usa_lista_de');
+            if (res.data && Array.isArray(res.data)) data = res.data;
         }
+        if (!data) {
+            const config = (typeof getSupabaseConfig === 'function') ? getSupabaseConfig() : { url: 'https://amkkuwgatjcbiyrykuoy.supabase.co', anonKey: 'sb_publishable_I5bemh3YRuiTNkMzWyCA3A_D_aqFlNJ' };
+            const rHeaders = { 'apikey': config.anonKey, 'Authorization': `Bearer ${config.anonKey}` };
+            const r = await fetch(`${config.url}/rest/v1/plantas?select=nombre,usa_lista_de`, { headers: rHeaders });
+            if (r.ok) data = await r.json();
+        }
+        if (data && Array.isArray(data)) {
+            if (!window.appData) window.appData = {};
+            if (!window.appData.plantasRules) window.appData.plantasRules = Object.assign({}, window.DEFAULT_PLANTAS_RULES || {});
+
+            data.forEach(r => {
+                if (r.nombre && r.usa_lista_de) {
+                    window.appData.plantasRules[r.nombre.trim().toUpperCase()] = r.usa_lista_de.trim().toUpperCase();
+                }
+            });
+
+            const supabasePlantas = data.map(r => r.nombre.trim().toUpperCase()).filter(n => n !== '');
+            let localPlantas = [];
+            try {
+                const stored = localStorage.getItem('sg_plantas');
+                if (stored) localPlantas = JSON.parse(stored);
+            } catch(e) {}
+
+            const defaultList = (window.DEFAULT_OFFICIAL_PLANTAS && Array.isArray(window.DEFAULT_OFFICIAL_PLANTAS))
+                ? window.DEFAULT_OFFICIAL_PLANTAS
+                : ['APS', 'APG', 'PPA', 'LA NUEVA VICENTIN', 'PGSM', 'DINALE', 'T6', 'TIMBUES', 'AMERICA', 'SG MONTAJES', 'NUEVA VICENTIN ARGENTINA', 'KRK DREYFUS'];
+            const merged = Array.from(new Set([...supabasePlantas, ...localPlantas, ...defaultList])).filter(Boolean);
+
+            if (window.appData) window.appData.plantas = merged;
+            try { localStorage.setItem('sg_plantas', JSON.stringify(merged)); } catch(e) {}
+
+            window.actualizarSelectsPlantas();
+        }
+    } catch(e) {
+        console.warn('Exception fetching plantas from Supabase:', e);
     }
 };
 
@@ -24643,8 +24413,9 @@ window.agregarNuevaPlanta = function() {
         window.appData.plantasRules[val] = aliasVal;
 
         // Explicitly upsert the new plant with its alias to Supabase
-        if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-            supabaseClient.from('plantas').upsert([{ nombre: val, usa_lista_de: aliasVal }], { onConflict: 'nombre' }).then(res => {
+        const dbCliPlant = (typeof getDbClient === 'function') ? getDbClient() : (window.supabaseDb || (typeof supabaseClient !== 'undefined' ? supabaseClient : null));
+        if (dbCliPlant) {
+            dbCliPlant.from('plantas').upsert([{ nombre: val, usa_lista_de: aliasVal }], { onConflict: 'nombre' }).then(res => {
                 if (res.error) {
                     console.warn(res.error);
                     alert("Error en Supabase (upsert 1): " + res.error.message);
@@ -24677,8 +24448,9 @@ window.eliminarPlanta = function(nombre) {
     }
 
     // Borrar físicamente de Supabase
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-        supabaseClient.from('plantas').delete().eq('nombre', nombre).then(res => {
+    const dbCliPlant = (typeof getDbClient === 'function') ? getDbClient() : (window.supabaseDb || (typeof supabaseClient !== 'undefined' ? supabaseClient : null));
+    if (dbCliPlant) {
+        dbCliPlant.from('plantas').delete().eq('nombre', nombre).then(res => {
             if (res.error) {
                 console.warn("Error borrando planta en Supabase:", res.error);
                 alert("Error borrando de la base de datos: " + res.error.message);
@@ -25910,7 +25682,7 @@ window.recalcularPreciosPorPlanta = function() {
 // versiones y datos automáticamente, incluso si nunca recargan la página.
 // ====================================================================
 
-window.CURRENT_APP_VERSION = '576';
+window.CURRENT_APP_VERSION = '581';
 window.PAGE_LOADED_AT = Date.now();
 window._lastAppUpdateTs = new Date().toISOString();
 window._updateBannerDismissedUntil = 0;
@@ -26032,4 +25804,16 @@ setInterval(function() {
         })
         .catch(() => {});
 }, 900000); // Chequea cada 15 minutos, NUNCA recarga solo
+
+// Carga y sincronización inmediata de plantas en inicio
+try {
+    if (typeof window.actualizarSelectsPlantas === 'function') window.actualizarSelectsPlantas();
+    if (typeof window.fetchPlantasFromSupabase === 'function') window.fetchPlantasFromSupabase();
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', function() {
+            if (typeof window.actualizarSelectsPlantas === 'function') window.actualizarSelectsPlantas();
+            if (typeof window.fetchPlantasFromSupabase === 'function') window.fetchPlantasFromSupabase();
+        });
+    }
+} catch(ePlInit) {}
 
