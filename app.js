@@ -41,7 +41,7 @@ window.findPedidoIndex = function(id) {
 };
 
 // --- ESTADO INICIAL Y ALMACENAMIENTO (SUPABASE DIRECT SYNC) ---
-console.warn('✅✅✅ APP.JS v573 - FUENTE DE DATOS EXCLUSIVA: SUPABASE ✅✅✅');
+console.warn('✅✅✅ APP.JS v580 - FUENTE DE DATOS EXCLUSIVA: SUPABASE ✅✅✅');
 try {
     localStorage.removeItem('PRESUPUESTOS_ITEMS_CACHE_V3');
 } catch(e) {}
@@ -79,6 +79,18 @@ window.isItemCustom = function(itemOrCode) {
 window.isMecanicoItemBase = window.isItemBase;
 window.isMecanicoItemCustom = window.isItemCustom;
 
+// Limpieza preventiva inmediata: Purga cualquier código base oficial que haya quedado erróneamente en PRESUPUESTO_DELETED_STOCK
+try {
+    let deletedStockInit = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
+    if (Array.isArray(deletedStockInit) && deletedStockInit.length > 0) {
+        const cleanedInit = deletedStockInit.filter(c => !window.isItemBase(c));
+        if (cleanedInit.length !== deletedStockInit.length) {
+            localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(cleanedInit));
+            console.log('🛡️ PRESUPUESTO_DELETED_STOCK saneado en inicio:', cleanedInit.length, 'ítems custom eliminados.');
+        }
+    }
+} catch(eInitDelStock) {}
+
 // Bases de datos globales centralizadas (Sincronizadas dinámicamente desde Supabase)
 window.clientesDB = window.clientesDB || [];
 window.condicionesDB = window.condicionesDB || [
@@ -106,6 +118,12 @@ window.purgeItemEverywhere = function(targetCode) {
     if (!targetCode) return;
     const cd = String(targetCode).split('_')[0].trim().toUpperCase();
     if (!cd || cd === 'UNDEFINED' || cd === 'NULL') return;
+
+    // PROTECCIÓN ESTRICTA: Los ítems base oficiales de Cargill (ELE-001..060 y MEC-001..064) NUNCA pueden ser eliminados
+    if (typeof window.isItemBase === 'function' && window.isItemBase(cd)) {
+        console.warn("🛡️ Protección activa: el ítem base oficial " + cd + " nunca puede ser eliminado del tarifario.");
+        return;
+    }
 
     // 1. Eliminar de arrays en memoria
     if (typeof window.presupuestosCatalogDB !== 'undefined' && Array.isArray(window.presupuestosCatalogDB)) {
@@ -1061,55 +1079,95 @@ try {
     }
 } catch(e) {}
 
-// Persistencia local robusta de ítems con sus monedas (U$D / $) para evitar que se pasen a pesos al refrescar
-window.savePresupuestoItemsCache = function(pid, items) {
-    if (!pid || !Array.isArray(items) || items.length === 0) return;
-    try {
-        const cache = JSON.parse(localStorage.getItem('PRESUPUESTOS_ITEMS_CACHE_V4') || '{}');
-        const key = String(pid).trim();
-        const existing = cache[key];
-        // Protección: Si ya hay ítems desglosados en caché, no permitir que un ítem sintético único (ej: ELE-057 o MEC-075) los pise
-        const isSyntheticSingle = (items.length === 1 && (items[0].codigo === 'ELE-057' || items[0].codigo === 'MEC-075') && (items[0].cantidad == 1 || items[0].unidad === 'horas' || items[0].unidad === 'u') && (!items[0].detalle || items[0].detalle === 'Oficial Esp' || items[0].detalle === 'Ingeniería de Reforma' || items[0].detalle === 'ingeniería de reforma' || items[0].detalle === 'SERVICIOS Y MONTAJES'));
-        if (isSyntheticSingle && Array.isArray(existing) && existing.length > 1) {
-            return;
-        }
-        cache[key] = JSON.parse(JSON.stringify(items));
-        localStorage.setItem('PRESUPUESTOS_ITEMS_CACHE_V4', JSON.stringify(cache));
-    } catch(e) {}
-};
+// Cache en memoria de alta velocidad para ítems y facturación (elimina miles de lecturas/escrituras síncronas a localStorage)
+let _inMemoryItemsCache = null;
+let _saveItemsCacheTimer = null;
 
 window.getPresupuestoItemsCache = function(pid) {
     if (!pid) return null;
-    try {
-        const cache = JSON.parse(localStorage.getItem('PRESUPUESTOS_ITEMS_CACHE_V4') || '{}');
-        const found = cache[String(pid).trim()];
-        return (Array.isArray(found) && found.length > 0) ? found : null;
-    } catch(e) { return null; }
+    const key = String(pid).trim();
+    if (!_inMemoryItemsCache) {
+        try {
+            _inMemoryItemsCache = JSON.parse(localStorage.getItem('PRESUPUESTOS_ITEMS_CACHE_V4') || '{}');
+        } catch(e) {
+            _inMemoryItemsCache = {};
+        }
+    }
+    const found = _inMemoryItemsCache[key];
+    return (Array.isArray(found) && found.length > 0) ? found : null;
 };
 
-// Persistencia local robusta de facturación para evitar que se borren al refrescar la página
-window.savePresupuestoFacturacionCache = function(pid, factData) {
-    if (!pid || !factData) return;
-    try {
-        const cache = JSON.parse(localStorage.getItem('PRESUPUESTOS_FACTURACION_CACHE_V1') || '{}');
-        const key = String(pid).trim();
-        cache[key] = {
-            facturado_porcentaje: parseFloat(factData.facturado_porcentaje || 0),
-            monto_facturado: parseFloat(factData.monto_facturado || 0),
-            estado_facturacion: factData.estado_facturacion || 'Pendiente',
-            estado: factData.estado,
-            historial_facturacion: Array.isArray(factData.historial_facturacion) ? factData.historial_facturacion : []
-        };
-        localStorage.setItem('PRESUPUESTOS_FACTURACION_CACHE_V1', JSON.stringify(cache));
-    } catch(e) {}
+window.savePresupuestoItemsCache = function(pid, items) {
+    if (!pid || !Array.isArray(items) || items.length === 0) return;
+    const key = String(pid).trim();
+    if (!_inMemoryItemsCache) {
+        try {
+            _inMemoryItemsCache = JSON.parse(localStorage.getItem('PRESUPUESTOS_ITEMS_CACHE_V4') || '{}');
+        } catch(e) {
+            _inMemoryItemsCache = {};
+        }
+    }
+    const existing = _inMemoryItemsCache[key];
+    const isSyntheticSingle = (items.length === 1 && (items[0].codigo === 'ELE-057' || items[0].codigo === 'MEC-075') && (items[0].cantidad == 1 || items[0].unidad === 'horas' || items[0].unidad === 'u') && (!items[0].detalle || items[0].detalle === 'Oficial Esp' || items[0].detalle === 'Ingeniería de Reforma' || items[0].detalle === 'ingeniería de reforma' || items[0].detalle === 'SERVICIOS Y MONTAJES'));
+    if (isSyntheticSingle && Array.isArray(existing) && existing.length > 1) {
+        return;
+    }
+    _inMemoryItemsCache[key] = items;
+    if (!_saveItemsCacheTimer) {
+        _saveItemsCacheTimer = setTimeout(() => {
+            _saveItemsCacheTimer = null;
+            try {
+                if (_inMemoryItemsCache) {
+                    localStorage.setItem('PRESUPUESTOS_ITEMS_CACHE_V4', JSON.stringify(_inMemoryItemsCache));
+                }
+            } catch(e) {}
+        }, 500);
+    }
 };
+
+let _inMemoryFactCache = null;
+let _saveFactCacheTimer = null;
 
 window.getPresupuestoFacturacionCache = function(pid) {
     if (!pid) return null;
-    try {
-        const cache = JSON.parse(localStorage.getItem('PRESUPUESTOS_FACTURACION_CACHE_V1') || '{}');
-        return cache[String(pid).trim()] || null;
-    } catch(e) { return null; }
+    const key = String(pid).trim();
+    if (!_inMemoryFactCache) {
+        try {
+            _inMemoryFactCache = JSON.parse(localStorage.getItem('PRESUPUESTOS_FACTURACION_CACHE_V1') || '{}');
+        } catch(e) {
+            _inMemoryFactCache = {};
+        }
+    }
+    return _inMemoryFactCache[key] || null;
+};
+
+window.savePresupuestoFacturacionCache = function(pid, factData) {
+    if (!pid || !factData) return;
+    const key = String(pid).trim();
+    if (!_inMemoryFactCache) {
+        try {
+            _inMemoryFactCache = JSON.parse(localStorage.getItem('PRESUPUESTOS_FACTURACION_CACHE_V1') || '{}');
+        } catch(e) {
+            _inMemoryFactCache = {};
+        }
+    }
+    _inMemoryFactCache[key] = {
+        facturado_porcentaje: parseFloat(factData.facturado_porcentaje || 0),
+        monto_facturado: parseFloat(factData.monto_facturado || 0),
+        estado_facturacion: factData.estado_facturacion || 'Pendiente',
+        estado: factData.estado,
+        historial_facturacion: Array.isArray(factData.historial_facturacion) ? factData.historial_facturacion : []
+    };
+    if (!_saveFactCacheTimer) {
+        _saveFactCacheTimer = setTimeout(() => {
+            _saveFactCacheTimer = null;
+            try {
+                if (_inMemoryFactCache) {
+                    localStorage.setItem('PRESUPUESTOS_FACTURACION_CACHE_V1', JSON.stringify(_inMemoryFactCache));
+                }
+            } catch(e) {}
+        }, 500);
+    }
 };
 
 window.preservarYRestaurarFacturacionPedido = function(p, existingP) {
@@ -1671,12 +1729,16 @@ function initSupabaseSync(callback) {
             let deletedStock = [];
             try {
                 deletedStock = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
+                if (typeof window.isItemBase === 'function') {
+                    deletedStock = deletedStock.filter(c => !window.isItemBase(c));
+                }
             } catch(e) {}
 
             tarRes.data.forEach(function(row) {
                 if (!row || !row.codigo) return;
                 const cUpper = String(row.codigo).trim().toUpperCase();
-                if (row.estado === 'ELIMINADOS' || deletedStock.includes(row.codigo) || deletedStock.includes(cUpper)) {
+                const isBase = typeof window.isItemBase === 'function' && window.isItemBase(cUpper);
+                if (!isBase && (row.estado === 'ELIMINADOS' || deletedStock.includes(row.codigo) || deletedStock.includes(cUpper))) {
                     if (!deletedStock.includes(row.codigo)) {
                         deletedStock.push(row.codigo);
                         try { localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedStock)); } catch(e) {}
@@ -1735,47 +1797,13 @@ function initSupabaseSync(callback) {
 
             const validCodes = new Set(Object.keys(dbByCode).map(k => String(k).trim().toUpperCase()));
 
-            // Supabase es la única fuente de verdad: cualquier código base que ya no exista en Supabase fue borrado
-            if (typeof window.OFFICIAL_BASE_ELECTRICO_CODES !== 'undefined') {
-                window.OFFICIAL_BASE_ELECTRICO_CODES.forEach(c => {
-                    const cu = String(c).trim().toUpperCase();
-                    if (!validCodes.has(cu)) {
-                        if (!deletedStock.includes(cu)) deletedStock.push(cu);
-                    }
-                });
-            }
-            if (typeof window.OFFICIAL_BASE_MECANICO_CODES !== 'undefined') {
-                window.OFFICIAL_BASE_MECANICO_CODES.forEach(c => {
-                    const cu = String(c).trim().toUpperCase();
-                    if (!validCodes.has(cu)) {
-                        if (!deletedStock.includes(cu)) deletedStock.push(cu);
-                    }
-                });
-            }
-            deletedStock = Array.from(new Set(deletedStock.map(c => String(c).trim().toUpperCase())));
+            // Blindar deletedStock: solo ítems custom pueden estar eliminados, nunca ítems base oficiales de Cargill
+            deletedStock = Array.from(new Set(deletedStock.filter(c => !window.isItemBase(c)).map(c => String(c).trim().toUpperCase())));
             try { localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedStock)); } catch(e) {}
 
-            // Purgar PRESUPUESTO_ELECTRICO_STOCK in situ
-            if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_ELECTRICO_STOCK)) {
-                for (let i = PRESUPUESTO_ELECTRICO_STOCK.length - 1; i >= 0; i--) {
-                    const c = String(PRESUPUESTO_ELECTRICO_STOCK[i]?.codigo || '').trim().toUpperCase();
-                    if (!validCodes.has(c) || deletedStock.includes(c)) {
-                        PRESUPUESTO_ELECTRICO_STOCK.splice(i, 1);
-                    }
-                }
-            }
-            // Purgar PRESUPUESTO_MECANICO_STOCK in situ
-            if (typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_MECANICO_STOCK)) {
-                for (let i = PRESUPUESTO_MECANICO_STOCK.length - 1; i >= 0; i--) {
-                    const c = String(PRESUPUESTO_MECANICO_STOCK[i]?.codigo || '').trim().toUpperCase();
-                    if (!validCodes.has(c) || deletedStock.includes(c)) {
-                        PRESUPUESTO_MECANICO_STOCK.splice(i, 1);
-                    }
-                }
-            }
-            // Purgar stockDB in situ
+            // Purgar stockDB in situ (los ítems base se conservan siempre)
             if (typeof window.stockDB !== 'undefined' && Array.isArray(window.stockDB)) {
-                window.stockDB = window.stockDB.filter(x => x && validCodes.has(String(x.codigo).trim().toUpperCase()) && !deletedStock.includes(String(x.codigo).trim().toUpperCase()));
+                window.stockDB = window.stockDB.filter(x => x && (window.isItemBase(x.codigo) || (validCodes.has(String(x.codigo).trim().toUpperCase()) && !deletedStock.includes(String(x.codigo).trim().toUpperCase()))));
             }
             // Purgar PRESUPUESTO_CUSTOM_ITEMS de localStorage
             try {
@@ -1786,16 +1814,14 @@ function initSupabaseSync(callback) {
                 }
             } catch(e) {}
 
-            // Reconstruir catálogo Eléctrico (toma el precio personalizado o actualizado disponible)
+            // Reconstruir catálogo Eléctrico (los ítems base oficiales ELE-001..060 se conservan SIEMPRE)
             if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') {
                 const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1450;
                 window.presupuestosCatalogDB = PRESUPUESTO_ELECTRICO_STOCK
                     .filter(baseItem => {
                         const c = String(baseItem.codigo || '').trim().toUpperCase();
+                        if (typeof window.isItemBase === 'function' && window.isItemBase(c)) return true;
                         if (deletedStock.includes(baseItem.codigo) || deletedStock.includes(c)) return false;
-                        if (tarRes.data && tarRes.data.length > 0) {
-                            return Boolean(dbByCode[baseItem.codigo]);
-                        }
                         return true;
                     })
                     .map(baseItem => {
@@ -1885,10 +1911,8 @@ function initSupabaseSync(callback) {
                 PRESUPUESTO_MECANICO_STOCK
                     .filter(baseItem => {
                         const c = String(baseItem.codigo || '').trim().toUpperCase();
+                        if (typeof window.isItemBase === 'function' && window.isItemBase(c)) return true;
                         if (deletedStock.includes(baseItem.codigo) || deletedStock.includes(c)) return false;
-                        if (tarRes.data && tarRes.data.length > 0) {
-                            return Boolean(dbByCode[baseItem.codigo]);
-                        }
                         return true;
                     })
                     .forEach(baseItem => {
@@ -1945,7 +1969,7 @@ function initSupabaseSync(callback) {
                                     descripcion: cleanDetalle,
                                     subrubro: arsRow.subrubro || baseItem.subrubro
                                 });
-                            } else if (!tarRes.data || tarRes.data.length === 0) {
+                            } else {
                                 const explicitUsd = (window._itemExplicitCurrency && window._itemExplicitCurrency[baseItem.codigo] === 'USD') || (baseItem.moneda === 'USD' || baseItem.moneda === 'U$D');
                                 mecaArr.push({
                                     ...baseItem,
@@ -2138,163 +2162,32 @@ function initSupabaseSync(callback) {
     // Supabase es la única fuente de verdad: jamás re-sembrar ni auto-upsertar ítems borrados
     window.sincronizarMaterialesFaltantesASupabase = async function() { return; };
 
-    // Función para sanear y actualizar presupuestos eléctricos existentes (elimina ítems mecánicos colados, restaura precios en 0 y recalcula totales)
+    // Función para sanear y actualizar presupuestos eléctricos existentes (desactivada: Supabase es la fuente de verdad y no debe sobreescribirse en masa al inicio)
     window.actualizarPresupuestosElectricosExistentes = async function() {
-        if (typeof appData === 'undefined' || !appData || !Array.isArray(appData.pedidos)) return;
-        const dbClient = (typeof getDbClient === 'function') ? getDbClient() : (typeof client !== 'undefined' ? client : null);
-        const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1450;
-        let anyChanged = false;
+        return;
+    };
 
-        // Sincronizar customPrices si existen
-        try {
-            const cpStr = localStorage.getItem('PRESUPUESTO_CUSTOM_PRICES');
-            if (cpStr) {
-                const cp = JSON.parse(cpStr);
-                if (typeof appData !== 'undefined' && appData && appData.customPrices) {
-                    Object.assign(appData.customPrices, cp);
-                }
-            }
-        } catch(eCp) {}
-
-        for (let p of appData.pedidos) {
-            if (!p) continue;
-            const pid = String(p.id || '').toUpperCase().trim();
-            const isElec = p.tipo_presupuesto === 'Eléctrico' || pid.includes('ELEC');
-            if (!isElec) continue;
-
-            const isSyntheticSingle = (Array.isArray(p.items) && p.items.length === 1 && (p.items[0].codigo === 'ELE-057' || p.items[0].codigo === 'MEC-075') && (p.items[0].cantidad == 1 || p.items[0].unidad === 'horas' || p.items[0].unidad === 'u'));
-            if (isSyntheticSingle) continue;
-
-            let pChanged = false;
-            if (!Array.isArray(p.items)) p.items = [];
-
-            // 1. Quitar ítems mecánicos colados accidentalmente en el presupuesto eléctrico (ej: MEC-018)
-            const initialCount = p.items.length;
-            p.items = p.items.filter(it => it && !String(it.codigo || '').toUpperCase().startsWith('MEC-'));
-            if (p.items.length !== initialCount) {
-                pChanged = true;
-            }
-
-            // 2. Corregir precios de ítems eléctricos de stock y recalcular subtotales
-            const pCotiz = parseFloat(p.cotizacion_materiales || p.cotizacion) || 
-                           (window.getPresupuestoCotizacion ? window.getPresupuestoCotizacion(p.id) : 0) || 
-                           (window.getCotizacionMateriales ? window.getCotizacionMateriales(p) : 1450) || 1450;
-            p.items.forEach(it => {
-                if (!it) return;
-                const code = String(it.codigo || '').trim().toUpperCase();
-                const isUSD = (typeof window.isItemUSD === 'function') ? window.isItemUSD(it, p) : (String(it.moneda || '').toUpperCase() === 'USD');
-                let currentPrice = parseFloat(it.precio !== undefined && it.precio !== null ? it.precio : (it.precio_unitario || 0)) || 0;
-                const cant = (parseFloat(it.cantidad) > 0) ? parseFloat(it.cantidad) : 1;
-
-                if (currentPrice <= 0 && !isUSD && (code.startsWith('ELE-') || isElec)) {
-                    if (typeof window.presupuestosCatalogDB !== 'undefined' && Array.isArray(window.presupuestosCatalogDB)) {
-                        const catE = window.presupuestosCatalogDB.find(x => x && x.codigo === code);
-                        if (catE && catE.precio > 0) currentPrice = catE.precio;
-                    }
-                    if (currentPrice <= 0 && typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_ELECTRICO_STOCK)) {
-                        const b = PRESUPUESTO_ELECTRICO_STOCK.find(x => x && x.codigo === code);
-                        if (b && b.precio > 0) currentPrice = b.precio;
-                    }
-                    if (currentPrice > 0) {
-                        it.precio = currentPrice;
-                        it.precio_unitario = currentPrice;
-                        it.precio_ars = currentPrice;
-                        it.subtotal = cant * currentPrice;
-                        pChanged = true;
-                    }
-                } else if (isUSD) {
-                    it.moneda = 'USD';
-                    it.is_material = true;
-                    const realU = (it.unidad && it.unidad !== 'USD' && it.unidad !== 'U$D') ? it.unidad : ((it.udm && it.udm !== 'USD' && it.udm !== 'U$D') ? it.udm : 'u');
-                    it.unidad = realU;
-                    it.udm = realU;
-                    const puUSD = parseFloat(it.precio_usd || it.precio || it.precio_unitario || 0) || 0;
-                    it.precio_usd = puUSD;
-                    it.precio = puUSD;
-                    it.precio_unitario = puUSD;
-                    it.precio_ars = puUSD * pCotiz;
-                    it.subtotal_usd = cant * puUSD;
-                    it.subtotal = cant * puUSD * pCotiz;
-                } else if (currentPrice > 0) {
-                    const expectedSub = cant * currentPrice;
-                    if (!it.subtotal || Math.abs((it.subtotal || 0) - expectedSub) > 0.01) {
-                        it.subtotal = expectedSub;
-                        pChanged = true;
-                    }
+    // Cache de consulta instantánea O(1) de artículos de catálogo para eliminar miles de búsquedas lineales
+    let _cachedCatalogMap = null;
+    window.getCatalogItemFast = function(code) {
+        if (!code) return null;
+        const cUp = String(code).toUpperCase().trim();
+        if (!_cachedCatalogMap) {
+            _cachedCatalogMap = new Map();
+            const list = [
+                ...(window.presupuestoMecanicoDB || []),
+                ...(window.presupuestosCatalogDB || []),
+                ...(typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_MECANICO_STOCK) ? PRESUPUESTO_MECANICO_STOCK : []),
+                ...(typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_ELECTRICO_STOCK) ? PRESUPUESTO_ELECTRICO_STOCK : [])
+            ];
+            list.forEach(c => {
+                if (c) {
+                    if (c.codigo) _cachedCatalogMap.set(String(c.codigo).toUpperCase().trim(), c);
+                    if (c.id) _cachedCatalogMap.set(String(c.id).toUpperCase().trim(), c);
                 }
             });
-
-            // 3. Recalcular importe neto del presupuesto según sumatoria real de sus ítems
-            const sumSubtotales = p.items.reduce((acc, it) => acc + (parseFloat(it.subtotal) || 0), 0);
-            if (sumSubtotales > 0 && Math.abs((p.importe || 0) - sumSubtotales) > 0.01) {
-                p.importe = sumSubtotales;
-                p.importe_neto = sumSubtotales;
-                pChanged = true;
-            }
-
-            if (pChanged) {
-                anyChanged = true;
-                if (typeof window.savePresupuestoItemsCache === 'function') {
-                    window.savePresupuestoItemsCache(p.id, p.items);
-                }
-                // Sincronizar en Supabase tanto en 'presupuestos' como en 'presupuesto_items'
-                if (dbClient) {
-                    try {
-                        const row = (typeof window.buildPresupuestoSupabaseRow === 'function') ? window.buildPresupuestoSupabaseRow(p) : null;
-                        if (row) {
-                            await dbClient.from('presupuestos').upsert([row], { onConflict: 'id' });
-                        }
-                        if (p.items.length > 0) {
-                            await dbClient.from('presupuesto_items').delete().eq('presupuesto_id', String(p.id).trim());
-                            const itemRows = p.items.map((it, idx) => {
-                                const cant = parseFloat(it.cantidad || 0) || 1;
-                                const isUSD = (typeof window.isItemUSD === 'function') ? window.isItemUSD(it, p) : (String(it.moneda || '').toUpperCase() === 'USD');
-                                const pu = isUSD 
-                                    ? (parseFloat(it.precio_usd || it.precio || it.precio_unitario || 0) || 0)
-                                    : (parseFloat(it.precio !== undefined ? it.precio : (it.precio_unitario || 0)) || 0);
-                                const sub = isUSD
-                                    ? (parseFloat(it.subtotal_usd || (cant * pu)) || 0)
-                                    : (parseFloat(it.subtotal !== undefined ? it.subtotal : (cant * pu)) || 0);
-                                    const rawU = String(it.unidad || it.udm || '').trim();
-                                    const cleanU = (rawU && rawU !== 'USD' && rawU !== 'U$D') ? rawU : (isUSD ? 'u' : 'horas');
-                                    return {
-                                        id: `${String(p.id).trim()}-ITM-${String(idx + 1).padStart(2, '0')}`,
-                                        presupuesto_id: String(p.id).trim(),
-                                        codigo: String(it.codigo || '-'),
-                                        detalle: String(it.detalle || it.descripcion || 'Item Eléctrico'),
-                                        rubro: 'Eléctrico',
-                                        subrubro: isUSD ? 'Materiales y Equipos' : (it.subrubro || 'Mano de Obra MANTENIMIENTO'),
-                                        cantidad: cant,
-                                        unidad: cleanU,
-                                        precio_unitario: pu,
-                                        subtotal: sub,
-                                        moneda: isUSD ? 'USD' : 'ARS',
-                                        orden: idx + 1
-                                    };
-                            });
-                            const upRes = await dbClient.from('presupuesto_items').upsert(itemRows, { onConflict: 'id' });
-                            if (upRes && upRes.error) {
-                                const itemRowsNoMoneda = itemRows.map(r => { const { moneda, ...rest } = r; return rest; });
-                                await dbClient.from('presupuesto_items').upsert(itemRowsNoMoneda, { onConflict: 'id' });
-                            }
-                        }
-                        console.log("☁️ Supabase: Presupuesto eléctrico existente " + p.id + " recalculado con total $" + p.importe);
-                    } catch(upErr) {
-                        console.warn("Aviso al actualizar presupuesto eléctrico en Supabase:", upErr);
-                    }
-                }
-            }
         }
-
-        if (anyChanged) {
-            try { localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appData)); } catch(e) {}
-            if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
-            if (typeof window.renderFacturacionTable === 'function') window.renderFacturacionTable();
-        }
-
-        if (typeof window.sincronizarMaterialesFaltantesASupabase === 'function') {
-            window.sincronizarMaterialesFaltantesASupabase();
-        }
+        return _cachedCatalogMap.get(cUp) || null;
     };
 
     // Helper universal para ordenar ítems de presupuestos respetando el orden oficial del tarifario
@@ -2302,22 +2195,34 @@ function initSupabaseSync(callback) {
         if (!it) return 999999;
         const code = String(it.codigo || it.id || '').toUpperCase().trim();
         if (!code || code === '-') return 999998;
+        const sub = String(it.subrubro || '').toLowerCase();
+        const isMat = Boolean(it.is_material || sub.includes('material') || sub.includes('equipo') || sub.includes('insumo') || String(it.moneda || '').toUpperCase() === 'USD');
 
         // 1. Ítems Mecánicos (MEC-XXX)
         if (code.startsWith('MEC-')) {
             const match = code.match(/^MEC-0*(\d+)/);
             const num = match ? parseInt(match[1], 10) : 999;
-            // 1. Materiales y Equipos: MEC-001 a MEC-009
-            if (num >= 1 && num <= 9) return 1000 + num;
-            // 2. Mano de Obra en Taller: MEC-010 a MEC-017
-            if (num >= 10 && num <= 17) return 2000 + num;
-            // 3. Mano de Obra Mantenimiento: MEC-018 a MEC-024
-            if (num >= 18 && num <= 24) return 3000 + num;
-            // 4. Mano de Obra Parada de Planta: MEC-025 a MEC-031
-            if (num >= 25 && num <= 31) return 4000 + num;
-            // 5. Mano de Obra Emergencia Mantenimiento: MEC-032 a MEC-038
-            if (num >= 32 && num <= 38) return 5000 + num;
-            // 6. Otros Conceptos Mecánicos adicionales
+            // 1. Materiales y Equipos: MEC-001 a MEC-009, o cualquier ítem marcado como material
+            if ((num >= 1 && num <= 9) || isMat) return 1000 + num;
+            // 2. Mano de Obra en Taller: MEC-010 a MEC-015
+            if (num >= 10 && num <= 15) return 2000 + num;
+            // 3. Mano de Obra Mantenimiento:
+            // Hs Normales: MEC-016 a MEC-022
+            if (num >= 16 && num <= 22) return 3000 + (num - 16);
+            // Hs Extra Simple: MEC-023 a MEC-029
+            if (num >= 23 && num <= 29) return 3100 + (num - 23);
+            // Hs Extra Doble: MEC-030 a MEC-036
+            if (num >= 30 && num <= 36) return 3200 + (num - 30);
+            // 4. Mano de Obra Parada de Planta:
+            // Hs Normales en parada: MEC-037 a MEC-043
+            if (num >= 37 && num <= 43) return 4000 + (num - 37);
+            // Hs Extra Simple en parada: MEC-044 a MEC-050
+            if (num >= 44 && num <= 50) return 4100 + (num - 44);
+            // Hs Extra Doble en parada: MEC-051 a MEC-057
+            if (num >= 51 && num <= 57) return 4200 + (num - 51);
+            // 5. Mano de Obra Emergencia: MEC-058 a MEC-064
+            if (num >= 58 && num <= 64) return 5000 + (num - 58);
+            // Otros Conceptos Mecánicos adicionales
             return 6000 + num;
         }
 
@@ -2325,56 +2230,49 @@ function initSupabaseSync(callback) {
         if (code.startsWith('ELE-')) {
             const match = code.match(/^ELE-0*(\d+)/);
             const num = match ? parseInt(match[1], 10) : 999;
-            // 1. Materiales y Equipos: ELE-001 a ELE-027
-            if (num >= 1 && num <= 27) return 10000 + num;
+            // 1. Materiales y Equipos: ELE-001 a ELE-027, ELE-061 en adelante, o cualquier material
+            if ((num >= 1 && num <= 27) || num >= 61 || isMat) return 10000 + num;
 
             // 2. Mano de Obra Mantenimiento:
-            // Hs Normales (Prioridad 1): ELE-038 (Oficial Esp), ELE-039 (Oficial), ELE-040 (Medio Oficial), ELE-041 (Ayudante), ELE-042 (Chofer)
+            // Hs Normales (Prioridad 1): ELE-038 a ELE-042
             if (num >= 38 && num <= 42) return 20000 + (num - 38);
-            // Hs 36% (Prioridad 2): ELE-033 (Oficial Esp), ELE-034 (Oficial), ELE-035 (Medio Oficial), ELE-036 (Ayudante), ELE-037 (Chofer)
+            // Hs 36% (Prioridad 2): ELE-033 a ELE-037
             if (num >= 33 && num <= 37) return 20100 + (num - 33);
-            // Hs 76% (Prioridad 3): ELE-028 (Oficial Esp), ELE-029 (Oficial), ELE-030 (Medio Oficial), ELE-031 (Ayudante), ELE-032 (Chofer)
+            // Hs 76% (Prioridad 3): ELE-028 a ELE-032
             if (num >= 28 && num <= 32) return 20200 + (num - 28);
-            // Roles especiales de Mantenimiento: ELE-043 (Supervisor), ELE-044 (Coordinador), ELE-045 (Pañolero)
+            // Mano de Obra Emergencia Mantenimiento: ELE-043 a ELE-045
             if (num >= 43 && num <= 45) return 20300 + (num - 43);
 
             // 3. Mano de Obra Parada de Planta:
-            // Hs Normales (Prioridad 1): ELE-056 (Oficial Esp), ELE-057 (Oficial), ELE-058 (Medio Oficial), ELE-059 (Ayudante), ELE-060 (Chofer)
+            // Hs Normales (Prioridad 1): ELE-056 a ELE-060
             if (num >= 56 && num <= 60) return 30000 + (num - 56);
-            // Hs 36% (Prioridad 2): ELE-051 (Oficial Esp), ELE-052 (Oficial), ELE-053 (Medio Oficial), ELE-054 (Ayudante), ELE-055 (Chofer)
+            // Hs 36% (Prioridad 2): ELE-051 a ELE-055
             if (num >= 51 && num <= 55) return 30100 + (num - 51);
-            // Hs 76% (Prioridad 3): ELE-046 (Oficial Esp), ELE-047 (Oficial), ELE-048 (Medio Oficial), ELE-049 (Ayudante), ELE-050 (Chofer)
+            // Hs 76% (Prioridad 3): ELE-046 a ELE-050
             if (num >= 46 && num <= 50) return 30200 + (num - 46);
 
             // 4. Otros Conceptos Eléctricos adicionales
             return 40000 + num;
         }
 
-        // 3. Si no tiene prefijo MEC o ELE, buscar si el código existe en los catálogos
-        const catalog = [
-            ...(window.presupuestoMecanicoDB || []),
-            ...(window.presupuestosCatalogDB || []),
-            ...(typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined' ? PRESUPUESTO_MECANICO_STOCK : []),
-            ...(typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' ? PRESUPUESTO_ELECTRICO_STOCK : [])
-        ];
-        const found = catalog.find(c => c && (String(c.codigo).toUpperCase().trim() === code || String(c.id).toUpperCase().trim() === code));
+        // 3. Si no tiene prefijo MEC o ELE, buscar si el código existe en los catálogos en O(1)
+        const found = window.getCatalogItemFast(code);
         if (found && found.codigo && String(found.codigo).toUpperCase().trim() !== code) {
             return window.getItemTarifarioSortIndex(found);
         }
 
         // 4. Subrubros canónicos (para ítems genéricos / de texto libre)
-        const sub = String(it.subrubro || '').toLowerCase();
-        if (sub.includes('material') || sub.includes('equipo')) return 50000;
-        if (sub.includes('taller')) return 60000;
-        if (sub.includes('mantenimiento') && !sub.includes('emergencia')) return 70000;
-        if (sub.includes('parada')) return 80000;
-        if (sub.includes('emergencia')) return 90000;
-        if (sub.includes('electr')) return 100000;
-        if (sub.includes('civil')) return 110000;
-        if (sub.includes('estructur') || sub.includes('fabricac')) return 120000;
-        if (sub.includes('cañer') || sub.includes('piping')) return 130000;
-        if (sub.includes('automat')) return 140000;
-        if (sub.includes('ingenier')) return 150000;
+        if (isMat) return 10000;
+        if (sub.includes('taller')) return 20000;
+        if (sub.includes('mantenimiento') && !sub.includes('emergencia')) return 30000;
+        if (sub.includes('parada')) return 40000;
+        if (sub.includes('emergencia')) return 50000;
+        if (sub.includes('electr')) return 60000;
+        if (sub.includes('civil')) return 70000;
+        if (sub.includes('estructur') || sub.includes('fabricac')) return 80000;
+        if (sub.includes('cañer') || sub.includes('piping')) return 90000;
+        if (sub.includes('automat')) return 100000;
+        if (sub.includes('ingenier')) return 110000;
 
         return 999000 + (parseInt(it.orden || 0, 10) || 0);
     };
@@ -2397,40 +2295,33 @@ function initSupabaseSync(callback) {
         if (!pid) return [];
         pid = String(pid).trim();
 
-        // 1. Revisar si ya están en memoria en el pedido y no son un ítem sintético
+        // 1. Revisar memoria global de items de Supabase (fuente consolidada)
+        if (window._presupuestoItemsByPid && Array.isArray(window._presupuestoItemsByPid[pid]) && window._presupuestoItemsByPid[pid].length > 0) {
+            const items = window._presupuestoItemsByPid[pid];
+            if (typeof appData !== 'undefined' && appData && Array.isArray(appData.pedidos)) {
+                const p = appData.pedidos.find(x => x && String(x.id).trim() === pid);
+                if (p) p.items = items;
+            }
+            return items;
+        }
+
+        // 2. Revisar si ya están en memoria en el pedido con múltiples ítems reales
         if (typeof appData !== 'undefined' && appData && Array.isArray(appData.pedidos)) {
             const p = appData.pedidos.find(x => x && String(x.id).trim() === pid);
-            if (p && Array.isArray(p.items) && p.items.length > 0) {
-                const isSynth = (p.items.length === 1 && (p.items[0].codigo === 'ELE-057' || p.items[0].codigo === 'MEC-075'));
-                if (!isSynth) return p.items;
+            if (p && Array.isArray(p.items) && p.items.length > 1) {
+                return p.items;
             }
         }
 
-        // 2. Revisar memoria global de items
-        if (window._presupuestoItemsByPid && Array.isArray(window._presupuestoItemsByPid[pid]) && window._presupuestoItemsByPid[pid].length > 0) {
-            const isSynth = (window._presupuestoItemsByPid[pid].length === 1 && (window._presupuestoItemsByPid[pid][0].codigo === 'ELE-057' || window._presupuestoItemsByPid[pid][0].codigo === 'MEC-075'));
-            if (!isSynth) {
-                const items = window._presupuestoItemsByPid[pid];
-                if (typeof appData !== 'undefined' && appData && Array.isArray(appData.pedidos)) {
-                    const p = appData.pedidos.find(x => x && String(x.id).trim() === pid);
-                    if (p) p.items = items;
-                }
-                return items;
-            }
-        }
-
-        // 3. Revisar caché local
+        // 3. Revisar caché local si tiene múltiples ítems reales
         if (typeof window.getPresupuestoItemsCache === 'function') {
             const cached = window.getPresupuestoItemsCache(pid);
-            if (Array.isArray(cached) && cached.length > 0) {
-                const isSynth = (cached.length === 1 && (cached[0].codigo === 'ELE-057' || cached[0].codigo === 'MEC-075'));
-                if (!isSynth) {
-                    if (typeof appData !== 'undefined' && appData && Array.isArray(appData.pedidos)) {
-                        const p = appData.pedidos.find(x => x && String(x.id).trim() === pid);
-                        if (p) p.items = cached;
-                    }
-                    return cached;
+            if (Array.isArray(cached) && cached.length > 1) {
+                if (typeof appData !== 'undefined' && appData && Array.isArray(appData.pedidos)) {
+                    const p = appData.pedidos.find(x => x && String(x.id).trim() === pid);
+                    if (p) p.items = cached;
                 }
+                return cached;
             }
         }
 
@@ -2530,15 +2421,58 @@ function initSupabaseSync(callback) {
     };
 
     // 3. LECTURA DIRECTA Y EXCLUSIVA DE LA TABLA 'presupuesto_items' (Fuente Única de Verdad de renglones)
-    const syncPresupuestoItemsFromSupabase = function() {
+    const syncPresupuestoItemsFromSupabase = async function() {
         if (!client) return Promise.resolve();
         window.syncPresupuestoItemsFromSupabase = syncPresupuestoItemsFromSupabase;
-        return client.from('presupuesto_items').select('*').order('id', { ascending: true }).limit(100000).then(function(itemsRes) {
-            if (itemsRes.data && itemsRes.data.length > 0 && Array.isArray(appData.pedidos)) {
+
+        try {
+            // Paginación en paralelo: Supabase / PostgREST limita las respuestas a 1000 filas por consulta
+            let allItems = [];
+            try {
+                const [res1, res2] = await Promise.all([
+                    client.from('presupuesto_items').select('*').order('id', { ascending: true }).range(0, 999),
+                    client.from('presupuesto_items').select('*').order('id', { ascending: true }).range(1000, 1999)
+                ]);
+                if (res1 && !res1.error && Array.isArray(res1.data)) allItems = allItems.concat(res1.data);
+                if (res2 && !res2.error && Array.isArray(res2.data)) allItems = allItems.concat(res2.data);
+                if (res2 && res2.data && res2.data.length === 1000) {
+                    const res3 = await client.from('presupuesto_items').select('*').order('id', { ascending: true }).range(2000, 2999);
+                    if (res3 && !res3.error && Array.isArray(res3.data)) allItems = allItems.concat(res3.data);
+                }
+            } catch(sdkErr) {
+                console.warn("Aviso SDK paginación presupuesto_items:", sdkErr);
+            }
+
+            // Fallback REST directo con headers Range en paralelo si el SDK no trajo datos
+            if (allItems.length === 0) {
+                try {
+                    const config = (typeof getSupabaseConfig === 'function') ? getSupabaseConfig() : { url: 'https://amkkuwgatjcbiyrykuoy.supabase.co', anonKey: 'sb_publishable_I5bemh3YRuiTNkMzWyCA3A_D_aqFlNJ' };
+                    const headers1 = { 'apikey': config.anonKey, 'Authorization': `Bearer ${config.anonKey}`, 'Range': '0-999' };
+                    const headers2 = { 'apikey': config.anonKey, 'Authorization': `Bearer ${config.anonKey}`, 'Range': '1000-1999' };
+                    const [resp1, resp2] = await Promise.all([
+                        fetch(`${config.url}/rest/v1/presupuesto_items?order=id.asc`, { headers: headers1 }),
+                        fetch(`${config.url}/rest/v1/presupuesto_items?order=id.asc`, { headers: headers2 })
+                    ]);
+                    if (resp1.ok) {
+                        const d1 = await resp1.json();
+                        if (Array.isArray(d1)) allItems = allItems.concat(d1);
+                    }
+                    if (resp2.ok) {
+                        const d2 = await resp2.json();
+                        if (Array.isArray(d2)) allItems = allItems.concat(d2);
+                    }
+                } catch(restErr) {
+                    console.warn("Aviso REST paginación presupuesto_items:", restErr);
+                }
+            }
+
+            console.log(`📦 [SYNC-ITEMS] ${allItems.length} renglones consolidados desde Supabase (Paginación completa).`);
+
+            if (allItems.length > 0 && Array.isArray(appData.pedidos)) {
                 const itemsMap = {};
                 const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1450;
 
-                itemsRes.data.forEach(function(it) {
+                allItems.forEach(function(it) {
                     const pid = String(it.presupuesto_id || '').trim();
                     if (!itemsMap[pid]) itemsMap[pid] = [];
                     const cant = (parseFloat(it.cantidad) > 0) ? parseFloat(it.cantidad) : 1;
@@ -2788,16 +2722,15 @@ function initSupabaseSync(callback) {
                     if (activeP && Array.isArray(activeP.items) && activeP.items.length > 0) {
                         window.pedidoActivo.items = activeP.items;
                         if (typeof window.renderModalReportTable === 'function') {
-                            const curMode = (window.pedidoActivo.tipo_reporte || 'detallado');
+                            const curMode = (window.pedidoActivo.tipo_reporte === 'resumido') ? 'resumido' : 'detallado';
                             window.renderModalReportTable(window.pedidoActivo, curMode);
                         }
                     }
                 }
-                if (typeof window.actualizarPresupuestosElectricosExistentes === 'function') {
-                    window.actualizarPresupuestosElectricosExistentes();
-                }
             }
-        }).catch(function(err) { console.warn("Aviso presupuesto_items:", err); });
+        } catch(err) {
+            console.warn("Aviso presupuesto_items:", err);
+        }
     };
 
 
@@ -2827,7 +2760,9 @@ function initSupabaseSync(callback) {
                 pRes.data.forEach(p => {
                     const pid = String(p.id).trim();
                     const cached = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(pid) : null;
-                    if (cached && Array.isArray(cached) && cached.length > 0) {
+                    if (window._presupuestoItemsByPid && Array.isArray(window._presupuestoItemsByPid[pid]) && window._presupuestoItemsByPid[pid].length > 0) {
+                        p.items = window._presupuestoItemsByPid[pid];
+                    } else if (cached && Array.isArray(cached) && cached.length > 0) {
                         p.items = cached;
                     } else if (existingPedidosMap[pid] && Array.isArray(existingPedidosMap[pid].items) && existingPedidosMap[pid].items.length > 0) {
                         p.items = existingPedidosMap[pid].items;
@@ -2950,9 +2885,6 @@ function initSupabaseSync(callback) {
                 if (typeof window.renderFacturacionTable === 'function') window.renderFacturacionTable();
                 if (appData.pedidos.length > 0) {
                     syncPresupuestoItemsFromSupabase();
-                    if (typeof window.actualizarPresupuestosElectricosExistentes === 'function') {
-                        window.actualizarPresupuestosElectricosExistentes();
-                    }
                 }
             }
         })
@@ -4030,12 +3962,9 @@ window.forzarSincronizacionSupabase = async function() {
             try { localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appData)); } catch(e) {}
             if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
             if (typeof window.renderFacturacionTable === 'function') window.renderFacturacionTable();
-            if (appData.pedidos.length > 0) {
+            if (appData.pedidos.length > 0 && (!window._presupuestoItemsByPid || Object.keys(window._presupuestoItemsByPid).length === 0)) {
                 if (typeof window.syncPresupuestoItemsFromSupabase === 'function') {
-                    window.syncPresupuestoItemsFromSupabase();
-                }
-                if (typeof window.actualizarPresupuestosElectricosExistentes === 'function') {
-                    window.actualizarPresupuestosElectricosExistentes();
+                    await window.syncPresupuestoItemsFromSupabase();
                 }
             }
         }
@@ -4049,11 +3978,11 @@ window.rescatarYSubirPresupuestosPendientes = async function() {
     return;
 };
 
-// Auto-sincronización periódica y al regresar a la pestaña (para no depender de que el usuario recargue)
-let lastSilentPresupuestosSync = 0;
+// Auto-sincronización periódica protegida para no interrumpir ni ralentizar la navegación entre solapas
+let lastSilentPresupuestosSync = Date.now();
 function triggerSilentPresupuestosSync() {
     const now = Date.now();
-    if (now - lastSilentPresupuestosSync < 15000) return;
+    if (now - lastSilentPresupuestosSync < 60000) return; // Mínimo 1 minuto entre verificaciones
     lastSilentPresupuestosSync = now;
     if (typeof window.forzarSincronizacionSupabase === 'function') {
         window.forzarSincronizacionSupabase();
@@ -4070,18 +3999,6 @@ setInterval(triggerSilentPresupuestosSync, 60000);
 function saveData() {
     try {
         localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appData));
-        if (Array.isArray(appData.pedidos)) {
-            appData.pedidos.forEach(p => {
-                if (p && p.id && Array.isArray(p.items) && p.items.length > 0 && typeof window.savePresupuestoItemsCache === 'function') {
-                    window.savePresupuestoItemsCache(p.id, p.items);
-                }
-                if (p && p.id && (parseFloat(p.facturado_porcentaje || 0) > 0 || (Array.isArray(p.historial_facturacion) && p.historial_facturacion.length > 0))) {
-                    if (typeof window.savePresupuestoFacturacionCache === 'function') {
-                        window.savePresupuestoFacturacionCache(p.id, p);
-                    }
-                }
-            });
-        }
     } catch (e) {
         console.error("Error saving data to localStorage:", e);
     }
@@ -7156,21 +7073,12 @@ const PRESUPUESTO_MECANICO_STOCK = [
 ];
 
 
-// Purgar inmediatamente ítems marcados como eliminados del catálogo base antes de inicializar
+// Asegurar que los catálogos base oficiales nunca contengan ítems eliminados y sanear PRESUPUESTO_DELETED_STOCK
 try {
-    const initDel = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
+    let initDel = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
     if (Array.isArray(initDel) && initDel.length > 0) {
-        const delSet = new Set(initDel.map(c => String(c).trim().toUpperCase()));
-        for (let i = PRESUPUESTO_ELECTRICO_STOCK.length - 1; i >= 0; i--) {
-            if (delSet.has(String(PRESUPUESTO_ELECTRICO_STOCK[i]?.codigo).trim().toUpperCase())) {
-                PRESUPUESTO_ELECTRICO_STOCK.splice(i, 1);
-            }
-        }
-        for (let i = PRESUPUESTO_MECANICO_STOCK.length - 1; i >= 0; i--) {
-            if (delSet.has(String(PRESUPUESTO_MECANICO_STOCK[i]?.codigo).trim().toUpperCase())) {
-                PRESUPUESTO_MECANICO_STOCK.splice(i, 1);
-            }
-        }
+        initDel = initDel.filter(c => !window.isItemBase(c));
+        localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(initDel));
     }
 } catch(eInitDel) {}
 
@@ -7261,9 +7169,17 @@ function getActiveStockCatalog() {
     let deletedStock = [];
     try {
         deletedStock = JSON.parse(localStorage.getItem('PRESUPUESTO_DELETED_STOCK') || '[]');
+        if (typeof window.isItemBase === 'function') {
+            const cleaned = deletedStock.filter(c => !window.isItemBase(c));
+            if (cleaned.length !== deletedStock.length) {
+                deletedStock = cleaned;
+                try { localStorage.setItem('PRESUPUESTO_DELETED_STOCK', JSON.stringify(deletedStock)); } catch(e) {}
+            }
+        }
     } catch(e) {}
     const isDeleted = (cd) => {
         if (!cd) return false;
+        if (typeof window.isItemBase === 'function' && window.isItemBase(cd)) return false; // Los ítems base oficiales nunca se eliminan
         const u = String(cd).trim().toUpperCase();
         return deletedStock.includes(cd) || deletedStock.includes(u);
     };
@@ -13339,7 +13255,9 @@ function renderAssignmentsTable() {
         return tr;
     }
 
-    // Renderizado con o sin agrupación
+    // Renderizado ultra veloz en lote mediante DocumentFragment (elimina cientos de reflows del DOM)
+    const tableFragment = document.createDocumentFragment();
+
     if (tableGroupBy) {
         const groups = {};
         filtered.forEach(p => {
@@ -13374,21 +13292,22 @@ function renderAssignmentsTable() {
                     <span style="float: right; color: #f8fafc; font-family: monospace; font-size: 11.5px; font-weight: 700;">Subtotal: $${grpTotal.toLocaleString('es-AR', {minimumFractionDigits: 0, maximumFractionDigits: 2})}</span>
                 </td>
             `;
-            listBody.appendChild(headerTr);
+            tableFragment.appendChild(headerTr);
 
             grpItems.forEach(p => {
                 const tr = createBudgetTableRow(p);
                 tr.classList.add(`group-item-${grpId}`);
                 if (isCollapsed) tr.style.display = 'none';
-                listBody.appendChild(tr);
+                tableFragment.appendChild(tr);
             });
         });
     } else {
         filtered.forEach(p => {
             const tr = createBudgetTableRow(p);
-            listBody.appendChild(tr);
+            tableFragment.appendChild(tr);
         });
     }
+    listBody.appendChild(tableFragment);
 };
 
 // 5. PLANILLA DETALLE / AUTORIZACIÓN PRESEA
@@ -14249,13 +14168,15 @@ window.verDetallePedido = function(id, explicitMode) {
     if (!pedido) return;
     const pid = String(id).trim();
 
-    // 1. Mirar inmediatamente en presupuesto_items (caché local o diccionario global) si no tiene ítems o tiene solo 1 de contingencia
-    if (!pedido.items || pedido.items.length === 0 || (pedido.items.length === 1 && (pedido.items[0].codigo === 'ELE-057' || pedido.items[0].codigo === 'MEC-075'))) {
-        const cached = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(pid) : null;
-        if (cached && Array.isArray(cached) && cached.length > 0) {
-            pedido.items = cached;
-        } else if (window._presupuestoItemsByPid && Array.isArray(window._presupuestoItemsByPid[pid]) && window._presupuestoItemsByPid[pid].length > 0) {
+    // 1. Mirar inmediatamente en presupuesto_items (diccionario global de Supabase o caché local) si no tiene ítems o tiene solo 1 ítem
+    if (!pedido.items || pedido.items.length <= 1) {
+        if (window._presupuestoItemsByPid && Array.isArray(window._presupuestoItemsByPid[pid]) && window._presupuestoItemsByPid[pid].length > 0) {
             pedido.items = window._presupuestoItemsByPid[pid];
+        } else {
+            const cached = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(pid) : null;
+            if (cached && Array.isArray(cached) && cached.length > 0) {
+                pedido.items = cached;
+            }
         }
     }
 
@@ -14297,8 +14218,9 @@ window.verDetallePedido = function(id, explicitMode) {
 
     openModal('tpl-modal-auth');
 
-    // 2. Traer directamente de la tabla 'presupuesto_items' de Supabase para garantizar todos los items reales
-    if (typeof window.fetchPresupuestoItemsDirect === 'function') {
+    // 2. Traer directamente de la tabla 'presupuesto_items' de Supabase SOLO si aún no los tiene cargados en memoria
+    const needsItemsFetch = (!pedido.items || pedido.items.length <= 1);
+    if (needsItemsFetch && typeof window.fetchPresupuestoItemsDirect === 'function') {
         window.fetchPresupuestoItemsDirect(pid).then(directItems => {
             if (Array.isArray(directItems) && directItems.length > 0) {
                 const sortedDirect = (typeof window.sortPresupuestoItemsTarifario === 'function')
@@ -14317,7 +14239,7 @@ window.verDetallePedido = function(id, explicitMode) {
                         });
                     }
                     if (typeof window.renderModalReportTable === 'function') {
-                        const curMode = (explicitMode === 'editar' || explicitMode === 'detallado_edit') ? 'detallado_edit' : (window.pedidoActivo.tipo_reporte || 'detallado');
+                        const curMode = (explicitMode === 'editar' || explicitMode === 'detallado_edit') ? 'detallado_edit' : 'detallado';
                         window.renderModalReportTable(window.pedidoActivo, curMode);
                     }
                 }
@@ -15147,8 +15069,8 @@ window.verDetallePedido = function(id, explicitMode) {
         toggleContainer.style.display = 'inline-flex';
     }
 
-    // Renderizar la tabla de propuesta comercial (Detallado o Resumido) de forma directa
-    renderModalReportTable(p, (explicitMode === 'editar' || explicitMode === 'detallado_edit') ? 'detallado_edit' : (p.tipo_reporte || 'detallado'));
+    // Renderizar la tabla de propuesta comercial: siempre garantizar modo detallado al abrir para ver cada ítem
+    renderModalReportTable(p, (explicitMode === 'editar' || explicitMode === 'detallado_edit') ? 'detallado_edit' : 'detallado');
 
     // Actualizar badge de estado en el modal
     const badgeContainer = document.getElementById('modal-status-badge-container');
@@ -19824,71 +19746,118 @@ if (curPlanta === 'APA') curPlanta = 'APS';
                 : 0;
             const initialSubtotalUSD = isUSD && existing ? (existing.cantidad * numItemPrice) : 0;
 
-            // Subheaders and section banners for Eléctrico budget
-            if (reqTipoPresupuesto === 'Eléctrico') {
-                if (secIdx === 2) { // Mano de Obra MANTENIMIENTO
-                    if (index === 0) {
-                        html += `
-                            <tr style="background: rgba(6, 182, 212, 0.2); color: #22d3ee; font-weight: 900; font-size: 13px;">
-                                <td style="text-align: center; color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px;"></td>
-                                <td colspan="5" style="border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px; text-align: left; color: #22d3ee !important;"><strong>ACUERDO POR HS DE MANTENIMIENTO</strong></td>
-                            </tr>
-                            <tr style="background: rgba(234, 179, 8, 0.2); color: #fde047; font-weight: 800;">
-                                <td style="text-align: center; color: #fde047; border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px;"></td>
-                                <td colspan="5" style="border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px; color: #fde047 !important; font-size: 12px;"><strong>Mano de Obra por hs Normales</strong></td>
-                            </tr>
-                        `;
-                    } else if (index === 5) {
-                        html += `
-                            <tr style="background: rgba(234, 179, 8, 0.2); color: #fde047; font-weight: 800;">
-                                <td style="text-align: center; color: #fde047; border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px;"></td>
-                                <td colspan="5" style="border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px; color: #fde047 !important; font-size: 12px;"><strong>Mano de Obra por Hs al 36%</strong></td>
-                            </tr>
-                        `;
-                    } else if (index === 10) {
-                        html += `
-                            <tr style="background: rgba(234, 179, 8, 0.2); color: #fde047; font-weight: 800;">
-                                <td style="text-align: center; color: #fde047; border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px;"></td>
-                                <td colspan="5" style="border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px; color: #fde047 !important; font-size: 12px;"><strong>Mano de obra por Hs al 76%</strong></td>
-                            </tr>
-                        `;
-                    }
-                } else if (secIdx === 3) { // Mano de Obra PARADA DE PLANTA
-                    if (index === 0) {
-                        html += `
-                            <tr style="background: rgba(6, 182, 212, 0.2); color: #22d3ee; font-weight: 900; font-size: 13px;">
-                                <td style="text-align: center; color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px;"></td>
-                                <td colspan="5" style="border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px; text-align: left; color: #22d3ee !important;"><strong>ACUERDO POR HS EN PARADA DE PLANTA</strong></td>
-                            </tr>
-                            <tr style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; font-weight: 800;">
-                                <td style="text-align: center; color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px;"></td>
-                                <td colspan="5" style="border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px; color: #6ee7b7 !important;"><strong>Mano de Obra por hs Normales en parada de planta</strong></td>
-                            </tr>
-                        `;
-                    } else if (index === 5) {
-                        html += `
-                            <tr style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; font-weight: 800;">
-                                <td style="text-align: center; color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px;"></td>
-                                <td colspan="5" style="border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px; color: #6ee7b7 !important;"><strong>Mano de Obra por Hs al 36% en parada de planta</strong></td>
-                            </tr>
-                        `;
-                    } else if (index === 10) {
-                        html += `
-                            <tr style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; font-weight: 800;">
-                                <td style="text-align: center; color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px;"></td>
-                                <td colspan="5" style="border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px; color: #6ee7b7 !important;"><strong>Mano de obra por Hs al 76% en parada de planta</strong></td>
-                            </tr>
-                        `;
-                    }
-                } else if (secIdx === 4) { // Mano de Obra EMERGENCIA MANTENIMIENTO
-                    if (index === 0) {
-                        html += `
-                            <tr style="background: rgba(6, 182, 212, 0.2); color: #22d3ee; font-weight: 900; font-size: 13px;">
-                                <td style="text-align: center; color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px;"></td>
-                                <td colspan="5" style="border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px; text-align: left; color: #22d3ee !important;"><strong>MANO DE OBRA POR EMERGENCIA EN PLANTA SEGUN ACUERDO FIRMADO CON CARGILL</strong></td>
-                            </tr>
-                        `;
-                    }
+            // Subheaders and section banners for Eléctrico and Mecánico
+            const cd = String(item.codigo || '').trim().toUpperCase();
+            if (isElecItem) {
+                if (cd === 'ELE-038' || (secIdx === 2 && index === 0)) {
+                    html += `
+                        <tr style="background: rgba(6, 182, 212, 0.2); color: #22d3ee; font-weight: 900; font-size: 13px;">
+                            <td style="text-align: center; color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px; text-align: left; color: #22d3ee !important;"><strong>ACUERDO POR HS DE MANTENIMIENTO</strong></td>
+                        </tr>
+                        <tr style="background: rgba(234, 179, 8, 0.2); color: #fde047; font-weight: 800;">
+                            <td style="text-align: center; color: #fde047; border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px; color: #fde047 !important; font-size: 12px;"><strong>Mano de Obra por hs Normales</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'ELE-033' || (secIdx === 2 && index === 5)) {
+                    html += `
+                        <tr style="background: rgba(234, 179, 8, 0.2); color: #fde047; font-weight: 800;">
+                            <td style="text-align: center; color: #fde047; border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px; color: #fde047 !important; font-size: 12px;"><strong>Mano de Obra por Hs al 36%</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'ELE-028' || (secIdx === 2 && index === 10)) {
+                    html += `
+                        <tr style="background: rgba(234, 179, 8, 0.2); color: #fde047; font-weight: 800;">
+                            <td style="text-align: center; color: #fde047; border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px; color: #fde047 !important; font-size: 12px;"><strong>Mano de obra por Hs al 76%</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'ELE-043' || (secIdx === 4 && index === 0)) {
+                    html += `
+                        <tr style="background: rgba(6, 182, 212, 0.2); color: #22d3ee; font-weight: 900; font-size: 13px;">
+                            <td style="text-align: center; color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px; text-align: left; color: #22d3ee !important;"><strong>MANO DE OBRA POR EMERGENCIA EN PLANTA SEGUN ACUERDO FIRMADO CON CARGILL</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'ELE-056' || (secIdx === 3 && index === 0)) {
+                    html += `
+                        <tr style="background: rgba(6, 182, 212, 0.2); color: #22d3ee; font-weight: 900; font-size: 13px;">
+                            <td style="text-align: center; color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px; text-align: left; color: #22d3ee !important;"><strong>ACUERDO POR HS EN PARADA DE PLANTA</strong></td>
+                        </tr>
+                        <tr style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; font-weight: 800;">
+                            <td style="text-align: center; color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px; color: #6ee7b7 !important;"><strong>Mano de Obra por hs Normales en parada de planta</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'ELE-051' || (secIdx === 3 && index === 5)) {
+                    html += `
+                        <tr style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; font-weight: 800;">
+                            <td style="text-align: center; color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px; color: #6ee7b7 !important;"><strong>Mano de Obra por Hs al 36% en parada de planta</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'ELE-046' || (secIdx === 3 && index === 10)) {
+                    html += `
+                        <tr style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; font-weight: 800;">
+                            <td style="text-align: center; color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px; color: #6ee7b7 !important;"><strong>Mano de obra por Hs al 76% en parada de planta</strong></td>
+                        </tr>
+                    `;
+                }
+            } else if (cd.startsWith('MEC-')) {
+                // Subheaders para Mecánico
+                if (cd === 'MEC-016') {
+                    html += `
+                        <tr style="background: rgba(234, 179, 8, 0.2); color: #fde047; font-weight: 800;">
+                            <td style="text-align: center; color: #fde047; border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px; color: #fde047 !important; font-size: 12px;"><strong>Mano de Obra - Horas Normales (Mantenimiento)</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'MEC-023') {
+                    html += `
+                        <tr style="background: rgba(234, 179, 8, 0.2); color: #fde047; font-weight: 800;">
+                            <td style="text-align: center; color: #fde047; border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px; color: #fde047 !important; font-size: 12px;"><strong>Mano de Obra - Horas Extra Simple (Mantenimiento)</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'MEC-030') {
+                    html += `
+                        <tr style="background: rgba(234, 179, 8, 0.2); color: #fde047; font-weight: 800;">
+                            <td style="text-align: center; color: #fde047; border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(234, 179, 8, 0.3); padding: 8px; color: #fde047 !important; font-size: 12px;"><strong>Mano de Obra - Horas Extra Doble (Mantenimiento)</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'MEC-037') {
+                    html += `
+                        <tr style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; font-weight: 800;">
+                            <td style="text-align: center; color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px; color: #6ee7b7 !important; font-size: 12px;"><strong>Mano de Obra - Horas Normales (Parada de Planta)</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'MEC-044') {
+                    html += `
+                        <tr style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; font-weight: 800;">
+                            <td style="text-align: center; color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px; color: #6ee7b7 !important; font-size: 12px;"><strong>Mano de Obra - Horas Extra Simple (Parada de Planta)</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'MEC-051') {
+                    html += `
+                        <tr style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; font-weight: 800;">
+                            <td style="text-align: center; color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(16, 185, 129, 0.3); padding: 8px; color: #6ee7b7 !important; font-size: 12px;"><strong>Mano de Obra - Horas Extra Doble (Parada de Planta)</strong></td>
+                        </tr>
+                    `;
+                } else if (cd === 'MEC-058') {
+                    html += `
+                        <tr style="background: rgba(6, 182, 212, 0.2); color: #22d3ee; font-weight: 900; font-size: 13px;">
+                            <td style="text-align: center; color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px;"></td>
+                            <td colspan="5" style="border: 1px solid rgba(6, 182, 212, 0.3); padding: 10px; text-align: left; color: #22d3ee !important;"><strong>MANO DE OBRA POR EMERGENCIA EN PLANTA SEGUN ACUERDO FIRMADO CON CARGILL</strong></td>
+                        </tr>
+                    `;
                 }
             }
 
@@ -19905,11 +19874,8 @@ if (curPlanta === 'APA') curPlanta = 'APS';
                     : numItemPrice.toLocaleString('es-AR', { minimumFractionDigits: (isUSD ? 2 : 0), maximumFractionDigits: 2 }))
                 : '0';
 
-            const isCustomItem = (typeof window.isMecanicoItemCustom === 'function')
-                ? window.isMecanicoItemCustom(item)
-                : Boolean(item.is_custom || item.isCustom);
-            const removeBtnHtml = (isCustomItem && isEditable)
-                ? `<button type="button" onclick="event.stopPropagation(); window.eliminarItemDelTarifario('${item.codigo}')" style="background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 4px; color: #ef4444; font-size: 11px; font-weight: 900; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; transition: all 0.15s ease;" title="Eliminar ítem nuevo cargado del tarifario">✕</button>`
+            const removeBtnHtml = (isEditable && (typeof window.isItemBase === 'function' ? !window.isItemBase(item.codigo) : true))
+                ? `<button type="button" onclick="event.stopPropagation(); window.eliminarItemDelTarifario('${item.codigo}')" style="background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 4px; color: #ef4444; font-size: 11px; font-weight: 900; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; transition: all 0.15s ease;" title="Eliminar ítem del tarifario">✕</button>`
                 : '';
 
             html += `
@@ -23694,17 +23660,16 @@ window.getPresupuestoFormattedItems = function(p, format) {
     const pid = String(p.id || '').trim();
 
     // Si no tiene ítems o tiene solo el ítem sintético de contingencia, buscar en caché y en el diccionario de presupuesto_items
-    if (items.length === 0 || (items.length === 1 && (items[0].codigo === 'ELE-057' || items[0].codigo === 'MEC-075'))) {
-        if (typeof window.getPresupuestoItemsCache === 'function') {
+    if (items.length <= 1) {
+        if (window._presupuestoItemsByPid && Array.isArray(window._presupuestoItemsByPid[pid]) && window._presupuestoItemsByPid[pid].length > 0) {
+            items = window._presupuestoItemsByPid[pid];
+            p.items = items;
+        } else if (typeof window.getPresupuestoItemsCache === 'function') {
             const cached = window.getPresupuestoItemsCache(pid);
-            if (Array.isArray(cached) && cached.length > 0 && !(cached.length === 1 && (cached[0].codigo === 'ELE-057' || cached[0].codigo === 'MEC-075'))) {
+            if (Array.isArray(cached) && cached.length > 0) {
                 items = cached;
                 p.items = cached;
             }
-        }
-        if ((items.length === 0 || (items.length === 1 && (items[0].codigo === 'ELE-057' || items[0].codigo === 'MEC-075'))) && window._presupuestoItemsByPid && Array.isArray(window._presupuestoItemsByPid[pid]) && window._presupuestoItemsByPid[pid].length > 0) {
-            items = window._presupuestoItemsByPid[pid];
-            p.items = items;
         }
     }
     const seenCodes = new Set();
@@ -23856,18 +23821,12 @@ window.getPresupuestoFormattedItems = function(p, format) {
     }
 
     if (finalFormat === 'proyecto') {
-        const catalog = [
-            ...(window.presupuestoMecanicoDB || []),
-            ...(window.presupuestosCatalogDB || []),
-            ...(typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined' ? PRESUPUESTO_MECANICO_STOCK : []),
-            ...(typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' ? PRESUPUESTO_ELECTRICO_STOCK : [])
-        ];
         const groupedLabor = {};
         let materials = [];
 
         validItems.forEach((item, idx) => {
             let subrubro = (item.subrubro || '').trim();
-            const foundCat = catalog.find(c => c && (c.codigo === item.codigo || c.id === item.codigo));
+            const foundCat = (typeof window.getCatalogItemFast === 'function') ? window.getCatalogItemFast(item.codigo) : null;
             if (!subrubro && foundCat && foundCat.subrubro) {
                 subrubro = foundCat.subrubro.trim();
             }
@@ -23885,11 +23844,11 @@ window.getPresupuestoFormattedItems = function(p, format) {
 
             if (!isMaterial && codeUpper) {
                 const mecNum = parseInt(codeUpper.replace(/^MEC-0*/, ''), 10);
-                if (codeUpper.startsWith('MEC-') && !isNaN(mecNum) && mecNum >= 1 && mecNum <= 9) {
+                if (codeUpper.startsWith('MEC-') && !isNaN(mecNum) && ((mecNum >= 1 && mecNum <= 9) || mecNum >= 65)) {
                     isMaterial = true;
                 }
                 const eleNum = parseInt(codeUpper.replace(/^ELE-0*/, ''), 10);
-                if (codeUpper.startsWith('ELE-') && !isNaN(eleNum) && eleNum >= 1 && eleNum <= 27) {
+                if (codeUpper.startsWith('ELE-') && !isNaN(eleNum) && ((eleNum >= 1 && eleNum <= 27) || eleNum >= 61)) {
                     isMaterial = true;
                 }
             }
@@ -24045,12 +24004,11 @@ window.getPresupuestoFormattedItems = function(p, format) {
     }
 
     // Separar con títulos según subrubro unificado (Mecánico y Eléctrico) para modo DETALLADO
-    const catalog = [...(window.presupuestoMecanicoDB || []), ...(window.presupuestosCatalogDB || []), ...(typeof PRESUPUESTO_MECANICO_STOCK !== 'undefined' ? PRESUPUESTO_MECANICO_STOCK : []), ...(typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' ? PRESUPUESTO_ELECTRICO_STOCK : [])];
     const groupsMap = {};
 
     validItems.forEach((it, idx) => {
         let subrubro = (it.subrubro || '').trim();
-        const foundCatItem = catalog.find(c => c && (c.codigo === it.codigo || c.id === it.codigo));
+        const foundCatItem = (typeof window.getCatalogItemFast === 'function') ? window.getCatalogItemFast(it.codigo) : null;
         if (!subrubro && foundCatItem && foundCatItem.subrubro) {
             subrubro = foundCatItem.subrubro.trim();
         }
@@ -24067,9 +24025,9 @@ window.getPresupuestoFormattedItems = function(p, format) {
 
         if (!isMaterial && codeUpper) {
             const mecNum = parseInt(codeUpper.replace(/^MEC-0*/, ''), 10);
-            if (codeUpper.startsWith('MEC-') && !isNaN(mecNum) && mecNum >= 1 && mecNum <= 9) isMaterial = true;
+            if (codeUpper.startsWith('MEC-') && !isNaN(mecNum) && ((mecNum >= 1 && mecNum <= 9) || mecNum >= 65)) isMaterial = true;
             const eleNum = parseInt(codeUpper.replace(/^ELE-0*/, ''), 10);
-            if (codeUpper.startsWith('ELE-') && !isNaN(eleNum) && eleNum >= 1 && eleNum <= 27) isMaterial = true;
+            if (codeUpper.startsWith('ELE-') && !isNaN(eleNum) && ((eleNum >= 1 && eleNum <= 27) || eleNum >= 61)) isMaterial = true;
         }
         if (!isMaterial && foundCatItem) {
             const fSub = String(foundCatItem.subrubro || '').toLowerCase();
@@ -24089,6 +24047,23 @@ window.getPresupuestoFormattedItems = function(p, format) {
             catKey = 'OBRA CIVIL Y EDILICIA';
         } else if (subLow.includes('mantenimiento') || subLow.includes('servicio')) {
             catKey = 'MANO DE OBRA MANTENIMIENTO';
+        } else if (codeUpper.startsWith('MEC-')) {
+            const num = parseInt(codeUpper.replace(/^MEC-0*/, ''), 10);
+            if (num >= 10 && num <= 15) catKey = 'MANO DE OBRA EN TALLER';
+            else if (num >= 16 && num <= 36) catKey = 'MANO DE OBRA MANTENIMIENTO';
+            else if (num >= 37 && num <= 57) catKey = 'MANO DE OBRA PARADA DE PLANTA';
+            else if (num >= 58 && num <= 64) catKey = 'MANO DE OBRA EMERGENCIA MANTENIMIENTO';
+            else if (num >= 65) catKey = 'MATERIALES Y EQUIPOS';
+            else if (subrubro) catKey = subrubro.toUpperCase();
+            else catKey = 'MANO DE OBRA EN TALLER';
+        } else if (codeUpper.startsWith('ELE-')) {
+            const num = parseInt(codeUpper.replace(/^ELE-0*/, ''), 10);
+            if ((num >= 1 && num <= 27) || num >= 61) catKey = 'MATERIALES Y EQUIPOS';
+            else if (num >= 28 && num <= 42) catKey = 'MANO DE OBRA MANTENIMIENTO';
+            else if (num >= 43 && num <= 45) catKey = 'MANO DE OBRA EMERGENCIA MANTENIMIENTO';
+            else if (num >= 46 && num <= 60) catKey = 'MANO DE OBRA PARADA DE PLANTA';
+            else if (subrubro) catKey = subrubro.toUpperCase();
+            else catKey = 'MANO DE OBRA MANTENIMIENTO';
         } else if (subrubro) {
             catKey = subrubro.toUpperCase();
         } else {
@@ -24188,8 +24163,6 @@ window.getPresupuestoFormattedItems = function(p, format) {
         return a.localeCompare(b);
     });
 
-
-
     const formatted = [];
     sortedCategoryKeys.forEach(catTitle => {
         let catItems = groupsMap[catTitle];
@@ -24198,7 +24171,53 @@ window.getPresupuestoFormattedItems = function(p, format) {
                 catItems = window.sortPresupuestoItemsTarifario(catItems);
             }
             formatted.push({ codigo: '-', detalle: catTitle, precio: '-', cantidad: '-', subtotal: '-', is_material: false });
-            catItems.forEach(item => formatted.push(item));
+            let hasShownHsNormalesMant = false;
+            let hasShownHs36Mant = false;
+            let hasShownHs76Mant = false;
+            let hasShownEmergMant = false;
+            let hasShownHsNormalesParada = false;
+            let hasShownHs36Parada = false;
+            let hasShownHs76Parada = false;
+
+            catItems.forEach(item => {
+                const cd = String(item.codigo || '').trim().toUpperCase();
+                const mEle = cd.match(/^ELE-0*(\d+)/);
+                const numEle = mEle ? parseInt(mEle[1], 10) : null;
+                const mMec = cd.match(/^MEC-0*(\d+)/);
+                const numMec = mMec ? parseInt(mMec[1], 10) : null;
+
+                // Subtitulos para Mano de Obra Mantenimiento
+                if (catTitle === 'MANO DE OBRA MANTENIMIENTO') {
+                    if (!hasShownHsNormalesMant && ((numEle !== null && numEle >= 38 && numEle <= 42) || (numMec !== null && numMec >= 16 && numMec <= 22))) {
+                        formatted.push({ codigo: '-', detalle: 'Mano de Obra por hs Normales', precio: '-', cantidad: '-', subtotal: '-', is_material: false });
+                        hasShownHsNormalesMant = true;
+                    } else if (!hasShownHs36Mant && ((numEle !== null && numEle >= 33 && numEle <= 37) || (numMec !== null && numMec >= 23 && numMec <= 29))) {
+                        formatted.push({ codigo: '-', detalle: 'Mano de Obra por Hs al 36%', precio: '-', cantidad: '-', subtotal: '-', is_material: false });
+                        hasShownHs36Mant = true;
+                    } else if (!hasShownHs76Mant && ((numEle !== null && numEle >= 28 && numEle <= 32) || (numMec !== null && numMec >= 30 && numMec <= 36))) {
+                        formatted.push({ codigo: '-', detalle: 'Mano de obra por Hs al 76%', precio: '-', cantidad: '-', subtotal: '-', is_material: false });
+                        hasShownHs76Mant = true;
+                    } else if (!hasShownEmergMant && ((numEle !== null && numEle >= 43 && numEle <= 45) || (numMec !== null && numMec >= 58 && numMec <= 64))) {
+                        formatted.push({ codigo: '-', detalle: 'Mano de Obra Emergencia Mantenimiento', precio: '-', cantidad: '-', subtotal: '-', is_material: false });
+                        hasShownEmergMant = true;
+                    }
+                }
+                // Subtitulos para Mano de Obra Parada de Planta
+                else if (catTitle === 'MANO DE OBRA PARADA DE PLANTA') {
+                    if (!hasShownHsNormalesParada && ((numEle !== null && numEle >= 56 && numEle <= 60) || (numMec !== null && numMec >= 37 && numMec <= 43))) {
+                        formatted.push({ codigo: '-', detalle: 'Mano de Obra por hs Normales en parada de planta', precio: '-', cantidad: '-', subtotal: '-', is_material: false });
+                        hasShownHsNormalesParada = true;
+                    } else if (!hasShownHs36Parada && ((numEle !== null && numEle >= 51 && numEle <= 55) || (numMec !== null && numMec >= 44 && numMec <= 50))) {
+                        formatted.push({ codigo: '-', detalle: 'Mano de Obra por Hs al 36% en parada de planta', precio: '-', cantidad: '-', subtotal: '-', is_material: false });
+                        hasShownHs36Parada = true;
+                    } else if (!hasShownHs76Parada && ((numEle !== null && numEle >= 46 && numEle <= 50) || (numMec !== null && numMec >= 51 && numMec <= 57))) {
+                        formatted.push({ codigo: '-', detalle: 'Mano de obra por Hs al 76% en parada de planta', precio: '-', cantidad: '-', subtotal: '-', is_material: false });
+                        hasShownHs76Parada = true;
+                    }
+                }
+
+                formatted.push(item);
+            });
         }
     });
 
@@ -25756,6 +25775,10 @@ window.deleteStockItem = function(codigo) {
 window.eliminarItemDelTarifario = function(code) {
     if (!code) return;
     const cleanCode = String(code).trim().toUpperCase();
+    if (typeof window.isItemBase === 'function' && window.isItemBase(cleanCode)) {
+        alert('El ítem ' + cleanCode + ' es un ítem base oficial del tarifario acordado con Cargill y no se puede eliminar.');
+        return;
+    }
     if (!confirm('¿Seguro que desea eliminar el ítem ' + cleanCode + ' del tarifario?')) return;
 
     // 1. Purga universal completa en memoria, DOM y localStorage
@@ -25887,7 +25910,7 @@ window.recalcularPreciosPorPlanta = function() {
 // versiones y datos automáticamente, incluso si nunca recargan la página.
 // ====================================================================
 
-window.CURRENT_APP_VERSION = '570';
+window.CURRENT_APP_VERSION = '576';
 window.PAGE_LOADED_AT = Date.now();
 window._lastAppUpdateTs = new Date().toISOString();
 window._updateBannerDismissedUntil = 0;
