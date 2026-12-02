@@ -1313,6 +1313,52 @@ window.clearDirtyPriceKeys = function(keys) {
     } catch(e) {}
 };
 
+// Cola persistente de reintentos para precios de tarifario (garantiza que ningún cambio se pierda por cortes de red)
+window.enqueuePendingTarifarioUpsert = function(rows) {
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    try {
+        const q = JSON.parse(localStorage.getItem('PRESUPUESTO_PENDING_PRICE_UPSERTS_V1') || '{}');
+        rows.forEach(r => { if (r && r.id) q[String(r.id)] = r; });
+        localStorage.setItem('PRESUPUESTO_PENDING_PRICE_UPSERTS_V1', JSON.stringify(q));
+    } catch(e) {}
+};
+
+window.clearPendingTarifarioUpsert = function(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    try {
+        const q = JSON.parse(localStorage.getItem('PRESUPUESTO_PENDING_PRICE_UPSERTS_V1') || '{}');
+        let mod = false;
+        ids.forEach(id => { if (id && q[String(id)]) { delete q[String(id)]; mod = true; } });
+        if (mod) localStorage.setItem('PRESUPUESTO_PENDING_PRICE_UPSERTS_V1', JSON.stringify(q));
+    } catch(e) {}
+};
+
+window.flushPendingTarifarioUpserts = async function(clientArg) {
+    try {
+        const client = clientArg || (typeof getDbClient === 'function' ? getDbClient() : null);
+        if (!client) return;
+        const q = JSON.parse(localStorage.getItem('PRESUPUESTO_PENDING_PRICE_UPSERTS_V1') || '{}');
+        const rows = Object.values(q).filter(r => r && r.id);
+        if (rows.length === 0) return;
+        const res = await client.from('tarifario').upsert(rows, { onConflict: 'id' });
+        if (!res || !res.error) {
+            window.clearPendingTarifarioUpsert(rows.map(r => r.id));
+            console.log(`☁️ Supabase: ${rows.length} precios pendientes de tarifario sincronizados con éxito.`);
+        } else {
+            console.warn("Aviso reintentando precios pendientes en Supabase:", res.error);
+        }
+    } catch(e) {}
+};
+
+if (typeof window !== 'undefined' && !window._tarifarioOnlineListenerAttached) {
+    window._tarifarioOnlineListenerAttached = true;
+    window.addEventListener('online', function() {
+        if (typeof window.flushPendingTarifarioUpserts === 'function') {
+            window.flushPendingTarifarioUpserts();
+        }
+    });
+}
+
 window.mergeRemotePresupuestosConLocal = function(remoteRows, existingPedidosMap) {
     const pendingMap = window.getPresupuestoPendingSyncMap();
     const mergedById = {};
@@ -1751,8 +1797,13 @@ function initSupabaseSync(callback) {
         }
     });
 
-    // 2.1. LECTURA DIRECTA DE LA TABLA 'tarifario' (Precios y Catálogo Vigente en Tiempo Real)
-    client.from('tarifario').select('*').limit(5000).then(function(tarRes) {
+    // 2.1. LECTURA DIRECTA DE LA TABLA 'tarifario' (primero vacía cualquier precio pendiente de sincronizar)
+    const _flushPromise = (typeof window.flushPendingTarifarioUpserts === 'function')
+        ? window.flushPendingTarifarioUpserts(client).catch(function() {})
+        : Promise.resolve();
+    _flushPromise.then(function() {
+        return client.from('tarifario').select('*').limit(5000);
+    }).then(function(tarRes) {
         if (tarRes.data && tarRes.data.length > 0) {
             const customPrices = getCustomItemPrices();
             const dirtyPriceKeys = (typeof window.getDirtyPriceKeys === 'function') ? window.getDirtyPriceKeys() : {};
@@ -1851,6 +1902,25 @@ function initSupabaseSync(callback) {
                 }
             } catch(e) {}
 
+            // Helper para detectar la moneda real persistida en Supabase para un código (sin convertir USD a pesos)
+            const _resolveDbCurrencyUSD = function(codeKey, codeRows, fallbackBaseMoneda) {
+                const list = Array.isArray(codeRows) ? codeRows : [];
+                const canonical = list.find(r => r && String(r.id || '').trim() === String(codeKey).trim());
+                if (canonical && canonical.moneda) {
+                    const cm = String(canonical.moneda).trim().toUpperCase();
+                    if (cm === 'USD' || cm === 'U$D') return true;
+                    if (cm === 'ARS') return false;
+                }
+                const hasPosUsd = list.some(r => r && (r.moneda === 'USD' || String(r.id || '').endsWith('_USD')) && parseFloat(r.precio) > 0);
+                const hasPosArs = list.some(r => r && (r.moneda === 'ARS' || String(r.id || '').endsWith('_ARS')) && parseFloat(r.precio) > 0);
+                if (hasPosUsd && !hasPosArs) return true;
+                if (window._itemExplicitCurrency && window._itemExplicitCurrency[codeKey]) {
+                    return window._itemExplicitCurrency[codeKey] === 'USD';
+                }
+                const fb = String(fallbackBaseMoneda || '').trim().toUpperCase();
+                return (fb === 'USD' || fb === 'U$D');
+            };
+
             // Reconstruir catálogo Eléctrico (los ítems base oficiales ELE-028..060 se conservan SIEMPRE)
             if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') {
                 const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1450;
@@ -1881,36 +1951,23 @@ function initSupabaseSync(callback) {
                             (baseItem.udm && (baseItem.udm.toLowerCase() === 'hs' || baseItem.udm.toLowerCase() === 'horas'))
                         );
 
-                        // Precio ARS: tomar de arsRow, customPrices, o baseItem
+                        // Precio ARS independiente (sin convertir desde USD)
                         let pArs = arsRow ? (parseFloat(arsRow.precio) || 0) : 0;
                         const cpArs = customPrices[baseItem.codigo] || customPrices[`${baseItem.codigo}_ARS`];
                         if (cpArs !== undefined && parseFloat(cpArs) > 0) pArs = parseFloat(cpArs);
-                        if (pArs <= 0 && baseItem.precio > 0) pArs = parseFloat(baseItem.precio);
-                        
-                        // Sanear explosión: si usdRow tiene un valor excesivo en ARS guardado erróneamente en columna USD
-                        if (usdRow && parseFloat(usdRow.precio) > 0) {
-                            const valUsd = parseFloat(usdRow.precio);
-                            if (pArs <= 0) {
-                                pArs = (valUsd > 50000) ? valUsd : Math.round(valUsd * cotizMat);
-                            }
-                        }
+                        if (pArs <= 0 && baseItem.moneda !== 'USD' && baseItem.precio > 0) pArs = parseFloat(baseItem.precio);
 
-                        // Sanear recursión multiplicativa de 1450 si pArs es exorbitante (> 2 millones)
-                        while (pArs > 2000000) {
-                            pArs = Math.round(pArs / cotizMat);
-                        }
-
-                        // Precio USD: respetar cualquier importe válido en USD (incluyendo > 500 como 1017); solo recalcular si falta o es ARS contaminado
+                        // Precio USD independiente (sin convertir desde ARS)
                         let pUsd = usdRow ? (parseFloat(usdRow.precio) || 0) : 0;
                         const cpUsd = customPrices[`${baseItem.codigo}_USD`];
-                        const hasExplicitUsdCustom = (cpUsd !== undefined && parseFloat(cpUsd) > 0);
-                        if (hasExplicitUsdCustom) pUsd = parseFloat(cpUsd);
-                        if (pUsd <= 0 || (!hasExplicitUsdCustom && pUsd > 50000)) {
-                            pUsd = pArs > 0 ? (Math.round((pArs / cotizMat) * 100) / 100) : 0;
-                        }
+                        if (cpUsd !== undefined && parseFloat(cpUsd) > 0) pUsd = parseFloat(cpUsd);
 
-                        // Moneda por defecto para Eléctrico: SIEMPRE ARS a menos que el usuario lo haya cambiado explícitamente a USD
-                        const explicitUsd = Boolean(window._itemExplicitCurrency && window._itemExplicitCurrency[baseItem.codigo] === 'USD');
+                        // Respetar la moneda real persistida en Supabase (si lo guardaron en USD, mantenerlo en USD y NO pasarlo a pesos)
+                        const explicitUsd = _resolveDbCurrencyUSD(baseItem.codigo, rows, baseItem.moneda);
+                        if (explicitUsd) {
+                            window._itemExplicitCurrency = window._itemExplicitCurrency || {};
+                            window._itemExplicitCurrency[baseItem.codigo] = 'USD';
+                        }
 
                         const activePrice = explicitUsd ? pUsd : pArs;
                         const cleanDet = (arsRow && arsRow.detalle && arsRow.detalle.trim() !== baseItem.codigo) ? arsRow.detalle.trim() : (baseItem.detalle || (usdRow ? usdRow.detalle : baseItem.codigo));
@@ -1984,16 +2041,18 @@ function initSupabaseSync(callback) {
                             if (seenKeys.has(k)) return;
                             seenKeys.add(k);
 
-                            const pair = byPlant[pl];
+                            const pair = byPlant[pl] || byPlant[''] || byPlant['GEN'];
                             if (pair) {
                                 const arsRow = pair.ars || pair.usd;
                                 const usdRow = pair.usd || pair.ars;
                                 const cleanDetalle = (arsRow.detalle && arsRow.detalle.trim() !== baseItem.codigo) ? arsRow.detalle.trim() : baseItem.detalle;
-                                const pArs = pair.ars ? (parseFloat(pair.ars.precio) || 0) : ((parseFloat(pair.usd.precio) || 0) * cotizMat);
-                                const pUsd = pair.usd ? (parseFloat(pair.usd.precio) || 0) : Math.round((pArs / cotizMat) * 100) / 100;
-                                const explicitUsd = (window._itemExplicitCurrency && window._itemExplicitCurrency[baseItem.codigo] === 'USD') ||
-                                                    (baseItem.moneda === 'USD' || baseItem.moneda === 'U$D') ||
-                                                    Boolean(pair.usd && !pair.ars);
+                                const pArs = pair.ars ? (parseFloat(pair.ars.precio) || 0) : 0;
+                                const pUsd = pair.usd ? (parseFloat(pair.usd.precio) || 0) : 0;
+                                const explicitUsd = _resolveDbCurrencyUSD(baseItem.codigo, rows, baseItem.moneda);
+                                if (explicitUsd) {
+                                    window._itemExplicitCurrency = window._itemExplicitCurrency || {};
+                                    window._itemExplicitCurrency[baseItem.codigo] = 'USD';
+                                }
 
                                 mecaArr.push({
                                     ...baseItem,
@@ -2060,11 +2119,13 @@ function initSupabaseSync(callback) {
                         seenKeys.add(k);
 
                         const cleanDetalle = (arsRow.detalle && arsRow.detalle.trim() !== codigo) ? arsRow.detalle.trim() : (sample.detalle || codigo);
-                        const pArs = pair.ars ? (parseFloat(pair.ars.precio) || 0) : ((parseFloat(pair.usd.precio) || 0) * cotizMat);
-                        const pUsd = pair.usd ? (parseFloat(pair.usd.precio) || 0) : Math.round((pArs / cotizMat) * 100) / 100;
-                        const explicitUsd = (window._itemExplicitCurrency && window._itemExplicitCurrency[codigo] === 'USD') ||
-                                            (sample.moneda === 'USD' || sample.moneda === 'U$D') ||
-                                            Boolean(pair.usd && !pair.ars);
+                        const pArs = pair.ars ? (parseFloat(pair.ars.precio) || 0) : 0;
+                        const pUsd = pair.usd ? (parseFloat(pair.usd.precio) || 0) : 0;
+                        const explicitUsd = _resolveDbCurrencyUSD(codigo, rows, sample.moneda);
+                        if (explicitUsd) {
+                            window._itemExplicitCurrency = window._itemExplicitCurrency || {};
+                            window._itemExplicitCurrency[codigo] = 'USD';
+                        }
 
                         mecaArr.push({
                             codigo: codigo,
@@ -2126,18 +2187,16 @@ function initSupabaseSync(callback) {
                     let pArs = arsRow ? (parseFloat(arsRow.precio) || 0) : 0;
                     const cpArs = customPrices[codigo] || customPrices[`${codigo}_ARS`];
                     if (cpArs !== undefined && parseFloat(cpArs) > 0) pArs = parseFloat(cpArs);
-                    if (pArs <= 0 && usdRow && parseFloat(usdRow.precio) > 0) pArs = Math.round((parseFloat(usdRow.precio) || 0) * cotizMat);
 
                     let pUsd = usdRow ? (parseFloat(usdRow.precio) || 0) : 0;
                     const cpUsd = customPrices[`${codigo}_USD`];
                     if (cpUsd !== undefined && parseFloat(cpUsd) > 0) pUsd = parseFloat(cpUsd);
-                    if (pUsd <= 0 && pArs > 0) pUsd = Math.round((pArs / cotizMat) * 100) / 100;
 
-                    const explicitUsd = !isLabor && (
-                        (window._itemExplicitCurrency && window._itemExplicitCurrency[codigo] === 'USD') ||
-                        (sample.moneda === 'USD' || sample.moneda === 'U$D') ||
-                        Boolean(usdRow && !arsRow && parseFloat(usdRow.precio) > 0 && (!arsRow || parseFloat(arsRow.precio) <= 0))
-                    );
+                    const explicitUsd = !isLabor && _resolveDbCurrencyUSD(codigo, rows, sample.moneda);
+                    if (explicitUsd) {
+                        window._itemExplicitCurrency = window._itemExplicitCurrency || {};
+                        window._itemExplicitCurrency[codigo] = 'USD';
+                    }
 
                     const activePrice = explicitUsd ? pUsd : pArs;
                     const activeRow = (explicitUsd ? usdRow : arsRow) || sample;
@@ -3290,12 +3349,17 @@ function initSupabaseSync(callback) {
                             );
                             const finalSubrubro = item.subrubro || (isMat ? 'Materiales y Equipos' : 'Mano de Obra MANTENIMIENTO');
 
-                            // Actualizar catálogo eléctrico
+                            // Actualizar catálogo eléctrico (sin pisar precio ARS con valor USD ni viceversa)
                             if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined') {
                                 const fe = PRESUPUESTO_ELECTRICO_STOCK.find(x => x.codigo === item.codigo);
                                 if (fe) {
-                                    fe.precio = nPrice;
-                                    fe.precio_unitario = nPrice;
+                                    if (m === 'USD') fe.precio_usd = nPrice;
+                                    else fe.precio_ars = nPrice;
+                                    const feMon = (fe.moneda || 'ARS').toUpperCase();
+                                    if (!m || m === feMon) {
+                                        fe.precio = nPrice;
+                                        fe.precio_unitario = nPrice;
+                                    }
                                     if (item.detalle && item.detalle.trim() !== item.codigo) fe.detalle = item.detalle.trim();
                                     if (item.subrubro && !fe.subrubro) fe.subrubro = item.subrubro;
                                 } else if (item.rubro === 'Eléctrico' || isElecCode) {
@@ -3308,6 +3372,9 @@ function initSupabaseSync(callback) {
                                          udm: item.unidad || (isMat ? 'c/u' : 'Hs'),
                                          precio: nPrice,
                                          precio_unitario: nPrice,
+                                         precio_ars: m === 'ARS' ? nPrice : (parseFloat(item.precio_ars) || 0),
+                                         precio_usd: m === 'USD' ? nPrice : (parseFloat(item.precio_usd) || 0),
+                                         moneda: m || 'ARS',
                                          stock: parseFloat(item.stock) || 999,
                                          estado: item.estado || 'ACTIVOS',
                                          is_custom: true
@@ -3317,8 +3384,13 @@ function initSupabaseSync(callback) {
                              if (typeof window.presupuestosCatalogDB !== 'undefined' && Array.isArray(window.presupuestosCatalogDB)) {
                                  const fcdb = window.presupuestosCatalogDB.find(x => x.codigo === item.codigo);
                                  if (fcdb) {
-                                     fcdb.precio = nPrice;
-                                     fcdb.precio_unitario = nPrice;
+                                     if (m === 'USD') fcdb.precio_usd = nPrice;
+                                     else fcdb.precio_ars = nPrice;
+                                     const fcdbMon = (fcdb.moneda || 'ARS').toUpperCase();
+                                     if (!m || m === fcdbMon) {
+                                         fcdb.precio = nPrice;
+                                         fcdb.precio_unitario = nPrice;
+                                     }
                                      if (item.detalle && item.detalle.trim() !== item.codigo) fcdb.detalle = item.detalle.trim();
                                      if (item.subrubro && !fcdb.subrubro) fcdb.subrubro = item.subrubro;
                                  } else if (item.rubro === 'Eléctrico' || isElecCode) {
@@ -3331,6 +3403,9 @@ function initSupabaseSync(callback) {
                                          udm: item.unidad || (isMat ? 'c/u' : 'Hs'),
                                          precio: nPrice,
                                          precio_unitario: nPrice,
+                                         precio_ars: m === 'ARS' ? nPrice : (parseFloat(item.precio_ars) || 0),
+                                         precio_usd: m === 'USD' ? nPrice : (parseFloat(item.precio_usd) || 0),
+                                         moneda: m || 'ARS',
                                          stock: parseFloat(item.stock) || 999,
                                          estado: item.estado || 'ACTIVOS',
                                          is_custom: true
@@ -5476,17 +5551,18 @@ window.getItemPriceFor = function(codigo, planta, moneda) {
                 } else if (m === 'USD') {
                     if (catE.precio_usd !== undefined && catE.precio_usd !== null && catE.precio_usd > 0) return catE.precio_usd;
                     if (catE.moneda === 'USD' && catE.precio > 0) return catE.precio;
-                    if (catE.precio_ars > 0) return Math.round((catE.precio_ars / cotizMat) * 100) / 100;
+                    return 0;
                 }
             }
         }
         if (typeof PRESUPUESTO_ELECTRICO_STOCK !== 'undefined' && Array.isArray(PRESUPUESTO_ELECTRICO_STOCK)) {
             const baseE = PRESUPUESTO_ELECTRICO_STOCK.find(x => x && x.codigo === codigo);
             if (baseE && baseE.precio > 0) {
-                if (m === 'ARS') return baseE.precio;
-                if (m === 'USD') return Math.round((baseE.precio / cotizMat) * 100) / 100;
+                if (m === 'ARS' && baseE.moneda !== 'USD') return baseE.precio;
+                if (m === 'USD' && baseE.moneda === 'USD') return baseE.precio;
             }
         }
+        if (m === 'USD') return 0;
     }
 
     // Si la moneda solicitada es USD
@@ -5753,19 +5829,12 @@ window.saveItemPriceFor = function(codigo, planta, moneda, price, originalSubrub
         });
     }
 
-    // Sincronizar en Supabase (app_state y tabla tarifario)
+    // Sincronizar en Supabase (tabla tarifario, deduplicado por id, con cola de reintentos anti-pérdida)
     try {
         const client = (typeof getDbClient === 'function') ? getDbClient() : null;
         if (client) {
-            if (typeof appData !== 'undefined' && appData && appData.customPrices) {
-                Promise.resolve(client.from('app_state').update({
-                    custom_prices: appData.customPrices,
-                    updated_at: new Date().toISOString()
-                }).eq('id', 'globalData')).catch(function() {});
-            }
-
-            const rubroVal = isElec ? 'Eléctrico' : ((typeof reqTipoPresupuesto !== 'undefined' && reqTipoPresupuesto === 'Mecánico') ? 'Mecánico' : 'Eléctrico');
-            const rowId = isElec ? `${codigo}_${m}` : (p ? `${codigo}_${p}_${m}` : `${codigo}_${m}`);
+            const isMecaCode = String(codigo || '').toUpperCase().trim().startsWith('MEC-');
+            const rubroVal = isElec ? 'Eléctrico' : (isMecaCode || (typeof reqTipoPresupuesto !== 'undefined' && reqTipoPresupuesto === 'Mecánico') ? 'Mecánico' : 'Eléctrico');
 
             // Garantizar detalle real en lugar del codigo
             let cleanDetalle = (originalDetalle || "").trim();
@@ -5790,59 +5859,92 @@ window.saveItemPriceFor = function(codigo, planta, moneda, price, originalSubrub
                 m === 'USD' ||
                 (!['hs', 'hora', 'horas'].includes(cleanUdm.toLowerCase().trim()) && !cleanSubrubro.toLowerCase().includes('mano de obra'))
             );
-            const defaultSub = isMatCheck ? 'Materiales y Equipos' : (rubroVal === 'Mecánico' ? 'Materiales y Equipos' : 'Mano de Obra MANTENIMIENTO');
+            const defaultSub = isMatCheck ? 'Materiales y Equipos' : (rubroVal === 'Mecánico' ? 'Mano de Obra MANTENIMIENTO' : 'Mano de Obra MANTENIMIENTO');
 
-            const upsertRow = {
-                id: rowId,
+            // Guardar moneda elegida explícitamente sin pisar el precio de la otra moneda (Pesos y Dólares son 100% independientes)
+            window._itemExplicitCurrency = window._itemExplicitCurrency || {};
+            window._itemExplicitCurrency[codigo] = m;
+            try {
+                localStorage.setItem('PRESUPUESTO_ITEM_EXPLICIT_CURRENCY', JSON.stringify(window._itemExplicitCurrency));
+            } catch(e) {}
+
+            const prevOtherPrice = (typeof window.getItemPriceFor === 'function')
+                ? (window.getItemPriceFor(codigo, p, m === 'USD' ? 'ARS' : 'USD') || 0)
+                : 0;
+            const usdVal = (m === 'USD') ? numPrice : prevOtherPrice;
+            const arsVal = (m === 'ARS') ? numPrice : prevOtherPrice;
+
+            const basePayload = {
                 codigo: codigo,
                 detalle: cleanDetalle,
                 rubro: rubroVal,
                 subrubro: cleanSubrubro || defaultSub,
                 unidad: cleanUdm || (isMatCheck ? 'c/u' : 'Hs'),
-                precio: numPrice,
                 stock: 999,
                 estado: 'ACTIVOS',
                 is_custom: true,
-                planta: isElec ? '' : p,
-                moneda: m
+                precio_ars: arsVal,
+                precio_usd: usdVal
             };
-            const upsertRows = [upsertRow];
-            if (isElec) {
-                const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1450;
-                const usdEquiv = (m === 'USD') ? numPrice : (numPrice > 0 ? Math.round((numPrice / cotizMat) * 100) / 100 : 0);
-                const arsEquiv = (m === 'ARS') ? numPrice : Math.round(numPrice * cotizMat);
 
-                upsertRows.push({
-                    ...upsertRow,
-                    id: `${codigo}_ARS`,
-                    moneda: 'ARS',
-                    precio: arsEquiv
-                });
-                upsertRows.push({
-                    ...upsertRow,
-                    id: `${codigo}_USD`,
-                    moneda: 'USD',
-                    precio: usdEquiv
-                });
-                upsertRows.push({
-                    ...upsertRow,
-                    id: codigo,
-                    moneda: m,
-                    precio: numPrice
-                });
-            }
-            client.from('tarifario').upsert(upsertRows, { onConflict: 'id' }).then(function(res) {
-                if (res && res.error) {
-                    console.warn("Aviso guardando en tarifario Supabase:", res.error);
-                } else {
-                    if (typeof window.clearDirtyPriceKeys === 'function') {
-                        window.clearDirtyPriceKeys(touchedPriceKeys);
+            // Map deduplicado estrictamente por 'id' (evita error Postgres 21000 ON CONFLICT duplicate id)
+            // Solo actualiza la fila de la moneda editada + la fila canónica 'codigo', SIN tocar ni borrar la otra moneda
+            const upsertMap = new Map();
+            upsertMap.set(codigo, { ...basePayload, id: codigo, planta: '', moneda: m, precio: numPrice });
+
+            if (isElec) {
+                upsertMap.set(`${codigo}_${m}`, { ...basePayload, id: `${codigo}_${m}`, planta: '', moneda: m, precio: numPrice });
+            } else {
+                const targetPlants = (isMatCheck || !p) ? ['APS', 'APG'] : [p];
+                targetPlants.forEach(pl => {
+                    upsertMap.set(`${codigo}_${pl}_${m}`, { ...basePayload, id: `${codigo}_${pl}_${m}`, planta: pl, moneda: m, precio: numPrice });
+                    if (isMatCheck) {
+                        customPrices[`${codigo}_${pl}_${m}`] = numPrice;
+                        if (m === 'ARS') customPrices[`${codigo}_${pl}`] = numPrice;
                     }
-                    console.log(`☁️ Supabase: Tarifario actualizado para ${codigo} (${p || 'GEN'}) en ${m}: ${numPrice}`);
+                });
+                if (isMatCheck) {
+                    try { localStorage.setItem('PRESUPUESTO_CUSTOM_PRICES', JSON.stringify(customPrices)); } catch(e) {}
                 }
-            }).catch(function() {});
+            }
+
+            const upsertRows = Array.from(upsertMap.values());
+            const upsertIds = upsertRows.map(r => r.id);
+
+            if (typeof window.enqueuePendingTarifarioUpsert === 'function') {
+                window.enqueuePendingTarifarioUpsert(upsertRows);
+            }
+
+            const executeUpsert = function(isRetry) {
+                client.from('tarifario').upsert(upsertRows, { onConflict: 'id' }).then(function(res) {
+                    if (res && res.error) {
+                        console.error("❌ Error guardando precio en tarifario Supabase:", res.error);
+                        if (!isRetry) {
+                            setTimeout(function() { executeUpsert(true); }, 1500);
+                        } else if (typeof showToast === 'function') {
+                            showToast(`⚠️ No se pudo guardar el precio de ${codigo} en la nube (${res.error.message || 'sin conexión'}). Se reintentará automáticamente.`, 'warning');
+                        }
+                    } else {
+                        if (typeof window.clearPendingTarifarioUpsert === 'function') {
+                            window.clearPendingTarifarioUpsert(upsertIds);
+                        }
+                        if (typeof window.clearDirtyPriceKeys === 'function') {
+                            window.clearDirtyPriceKeys(touchedPriceKeys);
+                        }
+                        console.log(`☁️ Supabase: Tarifario guardado OK para ${codigo} (${p || 'GEN'}) en ${m}: ${numPrice}`);
+                    }
+                }).catch(function(errNet) {
+                    console.error("❌ Error de red guardando precio en Supabase:", errNet);
+                    if (!isRetry) {
+                        setTimeout(function() { executeUpsert(true); }, 1500);
+                    }
+                });
+            };
+            executeUpsert(false);
         }
-    } catch(eDb) {}
+    } catch(eDb) {
+        console.error("❌ Excepción en saveItemPriceFor:", eDb);
+    }
 };
 
 window.saveCustomItemPrice = function(codigo, price, originalSubrubro = null, originalDetalle = null, originalUdm = null, plantaOverride = null, monedaOverride = null) {
@@ -19050,36 +19152,16 @@ window.toggleMecaItemCurrency = function(code) {
     // Precio actual en el input
     const currentPriceInField = window.parseArgNumber ? window.parseArgNumber(priceInput.value) : (parseFloat(priceInput.value.replace(/[^0-9.,]/g, '')) || 0);
 
+    // Pesos ($) y Dólares (U$D) son precios 100% independientes por ítem:
+    // Al cambiar de moneda, carga el precio propio guardado en ESA moneda (o 0 listo para tipear). Nunca copia ni convierte la otra moneda.
     let targetPrice = 0;
     if (newCurrency === 'USD') {
-        // Al pasar a USD: si hay un precio actual en ARS en el campo, convertirlo por la cotización de materiales
-        if (currentPriceInField > 0) {
-            targetPrice = Math.round((currentPriceInField / cotizMat) * 100) / 100;
-        } else {
-            const hasExplicitUSD = (typeof window.hasExplicitItemPrice === 'function')
-                ? window.hasExplicitItemPrice(code, curPlanta, 'USD')
-                : false;
-            if (hasExplicitUSD && typeof window.getItemPriceFor === 'function') {
-                targetPrice = window.getItemPriceFor(code, curPlanta, 'USD');
-            }
-            if (targetPrice > 50000) {
-                targetPrice = Math.round((targetPrice / cotizMat) * 100) / 100;
-            }
+        if (typeof window.getItemPriceFor === 'function') {
+            targetPrice = window.getItemPriceFor(code, curPlanta, 'USD') || 0;
         }
     } else {
-        // Al volver a ARS: si hay un precio actual en USD en el campo, convertirlo a pesos por cotizMat
-        if (currentPriceInField > 0) {
-            targetPrice = Math.round(currentPriceInField * cotizMat);
-        } else {
-            if (typeof window.getItemPriceFor === 'function') {
-                targetPrice = window.getItemPriceFor(code, curPlanta, 'ARS');
-            }
-            if (!targetPrice) {
-                targetPrice = basePriceARS;
-            }
-        }
-        if (targetPrice < 500 && basePriceARS > 5000 && !Number.isInteger(targetPrice) && Math.abs(targetPrice - (basePriceARS / (cotizMat || 1450))) < 2) {
-            targetPrice = basePriceARS;
+        if (typeof window.getItemPriceFor === 'function') {
+            targetPrice = window.getItemPriceFor(code, curPlanta, 'ARS') || 0;
         }
     }
 
@@ -19136,9 +19218,13 @@ window.toggleMecaItemCurrency = function(code) {
     if (typeof window.savePresupuestoFormDraft === 'function') {
         window.savePresupuestoFormDraft(true);
     }
+    // Persistir cambio de moneda y precio convertido en Supabase para que no se revierta al día siguiente
+    if (targetPrice > 0 && typeof window.saveItemPriceFor === 'function') {
+        window.saveItemPriceFor(code, curPlanta, newCurrency, targetPrice);
+    }
 
-    // Si pasó a USD y está en 0, auto-enfocamos el campo para que puedan ingresar el valor fácilmente
-    if (newCurrency === 'USD' && targetPrice === 0) {
+    // Si la moneda a la que cambió todavía está en 0, enfocar el campo para escribir directo el precio deseado
+    if (targetPrice === 0) {
         setTimeout(() => {
             try {
                 priceInput.focus();
@@ -19391,6 +19477,8 @@ if (curPlanta === 'APA') curPlanta = 'APS';
                     isUSD = (window._itemExplicitCurrency[item.codigo] === 'USD');
                 } else if (existing && existing.moneda) {
                     isUSD = (String(existing.moneda).toUpperCase() === 'USD' || String(existing.moneda).toUpperCase() === 'U$D');
+                } else if (item.moneda && (String(item.moneda).toUpperCase() === 'USD' || String(item.moneda).toUpperCase() === 'U$D')) {
+                    isUSD = true;
                 } else {
                     isUSD = false;
                 }
@@ -19438,9 +19526,6 @@ if (curPlanta === 'APA') curPlanta = 'APS';
                 } else if ((item.moneda === 'USD' || item.moneda === 'U$D') && item.precio && parseFloat(item.precio) > 0) {
                     numItemPrice = parseFloat(item.precio);
                     cameFromExplicitUsd = true;
-                } else if (item.precio && parseFloat(item.precio) > 0) {
-                    // Si el catálogo está en ARS pero el ítem se muestra en USD, convertir por cotizMat
-                    numItemPrice = Math.round((parseFloat(item.precio) / cotizMat) * 100) / 100;
                 } else {
                     numItemPrice = 0;
                 }
@@ -19920,6 +20005,15 @@ window.onMecaPriceInputChange = function(input) {
                     localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appData));
                 }
             }
+
+            // Autoguardado diferido (650ms) a Supabase aunque el usuario cierre o recargue sin hacer blur
+            window._priceDebounceTimers = window._priceDebounceTimers || {};
+            if (window._priceDebounceTimers[code]) clearTimeout(window._priceDebounceTimers[code]);
+            window._priceDebounceTimers[code] = setTimeout(function() {
+                if (typeof window.saveItemPriceFor === 'function') {
+                    window.saveItemPriceFor(code, curPlanta, itemCurrency, newPrice, subr, det, u);
+                }
+            }, 650);
         } catch(eCp) {}
     }
 
@@ -19999,6 +20093,10 @@ window.onMecaPriceInputBlur = function(input) {
             const catItem = cat.find(i => i.codigo === code);
             if (catItem) { subr = catItem.subrubro; det = catItem.detalle || catItem.descripcion; u = catItem.unidad; }
         }
+    }
+    if (window._priceDebounceTimers && window._priceDebounceTimers[code]) {
+        clearTimeout(window._priceDebounceTimers[code]);
+        delete window._priceDebounceTimers[code];
     }
     if (typeof window.saveItemPriceFor === 'function') {
         window.saveItemPriceFor(code, curPlanta, itemCurrency, newPrice, subr, det, u);
@@ -20570,7 +20668,7 @@ window.enviarEmailBackend = async function({ to, subject, html, text, reply_to, 
     for (const endpoint of endpoints) {
         try {
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 2500);
+            const timeoutId = setTimeout(() => controller.abort(), 35000);
             const resp = await fetch(endpoint, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -21157,7 +21255,12 @@ window.enviarEmailPedido = function(id) {
             const attachments = [];
             if (typeof window.generarPDFPresupuestoBase64 === 'function') {
                 try {
-                    const pdfB64 = await window.generarPDFPresupuestoBase64(p, chosenFmt);
+                    let pdfB64 = await window.generarPDFPresupuestoBase64(p, chosenFmt);
+                    if (!pdfB64) {
+                        console.warn('Reintentando generación de PDF oficial adjunto...');
+                        await new Promise(r => setTimeout(r, 350));
+                        pdfB64 = await window.generarPDFPresupuestoBase64(p, chosenFmt);
+                    }
                     if (pdfB64) {
                         const docTitle = (typeof window.getBudgetDocTitle === 'function') ? window.getBudgetDocTitle(p) : `Presupuesto_${nro}`;
                         const safeFilename = `${docTitle.replace(/[\/\\?%*:|"<>]/g, '_')}.pdf`;
@@ -21169,6 +21272,37 @@ window.enviarEmailPedido = function(id) {
                 } catch(pdfErr) {
                     console.warn('Error al generar PDF oficial adjunto:', pdfErr);
                 }
+            }
+
+            // CRÍTICO: Si no se pudo generar el PDF adjunto, detener el despacho para no enviar un correo sin cotización
+            if (attachments.length === 0) {
+                btnSendNow.disabled = false;
+                btnSendNow.innerHTML = '<i class="fas fa-paper-plane"></i> Enviar';
+                if (typeof showToast === 'function') {
+                    showToast('⚠️ No se pudo compilar el archivo PDF adjunto. Por favor, reintente o verifique los ítems del presupuesto.', 'error');
+                }
+                const errBox = document.getElementById('dispatch-email-error-box');
+                if (errBox) {
+                    window._dispatchFallbackGmail = ejecutarDespachoGmailWeb;
+                    window._dispatchFallbackMailto = ejecutarDespachoLocalMailto;
+                    errBox.style.display = 'block';
+                    errBox.innerHTML = `
+                        <div style="background: rgba(239, 68, 68, 0.15); border: 1.5px solid #ef4444; border-radius: 8px; padding: 12px 14px; color: #fca5a5; font-size: 12.5px; line-height: 1.5;">
+                            <strong>No se pudo compilar el archivo PDF adjunto.</strong><br>
+                            Para garantizar que el destinatario reciba la cotización oficial completa con sus especificaciones técnicas, el despacho fue detenido.<br>
+                            Podés descargar el PDF y enviarlo por las vías alternativas:
+                            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px;">
+                                <button type="button" onclick="if(window._dispatchFallbackGmail) window._dispatchFallbackGmail()" style="background: #ea4335; color: white; border: none; border-radius: 6px; padding: 7px 12px; font-weight: 700; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                                    <i class="fab fa-google"></i> Enviar con Gmail Web
+                                </button>
+                                <button type="button" onclick="if(window._dispatchFallbackMailto) window._dispatchFallbackMailto()" style="background: #334155; color: white; border: 1px solid #64748b; border-radius: 6px; padding: 7px 12px; font-weight: 700; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                                    <i class="fas fa-envelope"></i> Enviar con Mail / Outlook
+                                </button>
+                            </div>
+                        </div>
+                    `;
+                }
+                return;
             }
 
             // 2. Sumar archivos extras adjuntos
@@ -22615,14 +22749,38 @@ window.generarPDFPresupuestoBase64 = async function(p, format = null) {
         };
 
         if (typeof html2pdf !== 'undefined') {
-            html2pdf().set(opt).from(targetEl).outputPdf('datauristring').then(function(pdfAsString) {
+            try {
+                // 1. Intentar método preferente Blob -> FileReader (más estable y libre de límites de longitud)
+                const pdfBlob = await html2pdf().set(opt).from(targetEl).outputPdf('blob');
+                if (pdfBlob && pdfBlob.size > 0) {
+                    const b64 = await new Promise((resBlob) => {
+                        const reader = new FileReader();
+                        reader.onloadend = () => resBlob(reader.result);
+                        reader.onerror = () => resBlob(null);
+                        reader.readAsDataURL(pdfBlob);
+                    });
+                    if (b64) {
+                        if (container.parentNode) document.body.removeChild(container);
+                        resolve(b64);
+                        return;
+                    }
+                }
+            } catch(blobErr) {
+                console.warn('Aviso outputPdf blob, probando datauristring:', blobErr);
+            }
+
+            // 2. Fallback a outputPdf datauristring
+            try {
+                const pdfAsString = await html2pdf().set(opt).from(targetEl).outputPdf('datauristring');
                 if (container.parentNode) document.body.removeChild(container);
-                resolve(pdfAsString);
-            }).catch(err => {
-                console.error('Error in html2pdf:', err);
+                resolve(pdfAsString || null);
+                return;
+            } catch(err) {
+                console.error('Error in html2pdf datauristring:', err);
                 if (container.parentNode) document.body.removeChild(container);
                 resolve(null);
-            });
+                return;
+            }
         } else {
             console.error('html2pdf no está disponible');
             if (container.parentNode) document.body.removeChild(container);
@@ -25447,70 +25605,63 @@ window.confirmarNuevoItemTarifario = function() {
             if (dbClient) {
                 const rubroVal = (typeof reqTipoPresupuesto !== 'undefined' && reqTipoPresupuesto === 'Mecánico') ? 'Mecánico' : 'Eléctrico';
                 const upsertData = [];
-                const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1;
                 const isMat = (itemMoneda === 'USD');
-                const numUSD = isMat ? precio : Math.round((precio / cotizMat) * 100) / 100;
-                const numARS = isMat ? Math.round(precio * cotizMat) : precio;
+                const numUSD = isMat ? precio : 0;
+                const numARS = isMat ? 0 : precio;
+
+                // Fila canónica con la moneda exacta elegida por el usuario (sin convertir USD a pesos)
+                upsertData.push({
+                    id: nextCode,
+                    codigo: nextCode,
+                    detalle: detalle,
+                    rubro: rubroVal,
+                    subrubro: subrubro || (isMat ? 'Materiales y Equipos' : (rubroVal === 'Mecánico' ? 'Mano de Obra EN TALLER' : 'Mano de Obra MANTENIMIENTO')),
+                    unidad: udm,
+                    precio: precio,
+                    precio_ars: numARS,
+                    precio_usd: numUSD,
+                    stock: 999,
+                    estado: 'ACTIVOS',
+                    is_custom: true,
+                    planta: '',
+                    moneda: itemMoneda
+                });
 
                 if (rubroVal === 'Mecánico') {
                     ['APS', 'APG'].forEach(p => {
                         upsertData.push({
-                            id: `${nextCode}_${p}_ARS`,
+                            id: `${nextCode}_${p}_${itemMoneda}`,
                             codigo: nextCode,
                             detalle: detalle,
                             rubro: 'Mecánico',
                             subrubro: subrubro || (isMat ? 'Materiales y Equipos' : 'Mano de Obra EN TALLER'),
                             unidad: udm,
-                            precio: numARS,
+                            precio: precio,
+                            precio_ars: numARS,
+                            precio_usd: numUSD,
                             stock: 999,
                             estado: 'ACTIVOS',
                             is_custom: true,
                             planta: p,
-                            moneda: 'ARS'
-                        });
-                        upsertData.push({
-                            id: `${nextCode}_${p}_USD`,
-                            codigo: nextCode,
-                            detalle: detalle,
-                            rubro: 'Mecánico',
-                            subrubro: subrubro || (isMat ? 'Materiales y Equipos' : 'Mano de Obra EN TALLER'),
-                            unidad: udm,
-                            precio: numUSD,
-                            stock: 999,
-                            estado: 'ACTIVOS',
-                            is_custom: true,
-                            planta: p,
-                            moneda: 'USD'
+                            moneda: itemMoneda
                         });
                     });
                 } else {
                     upsertData.push({
-                        id: `${nextCode}_ARS`,
+                        id: `${nextCode}_${itemMoneda}`,
                         codigo: nextCode,
                         detalle: detalle,
                         rubro: 'Eléctrico',
                         subrubro: subrubro || (isMat ? 'Materiales y Equipos' : 'Mano de Obra MANTENIMIENTO'),
                         unidad: udm,
-                        precio: numARS,
+                        precio: precio,
+                        precio_ars: numARS,
+                        precio_usd: numUSD,
                         stock: 999,
                         estado: 'ACTIVOS',
                         is_custom: true,
                         planta: '',
-                        moneda: 'ARS'
-                    });
-                    upsertData.push({
-                        id: `${nextCode}_USD`,
-                        codigo: nextCode,
-                        detalle: detalle,
-                        rubro: 'Eléctrico',
-                        subrubro: subrubro || (isMat ? 'Materiales y Equipos' : 'Mano de Obra MANTENIMIENTO'),
-                        unidad: udm,
-                        precio: numUSD,
-                        stock: 999,
-                        estado: 'ACTIVOS',
-                        is_custom: true,
-                        planta: '',
-                        moneda: 'USD'
+                        moneda: itemMoneda
                     });
                 }
 
