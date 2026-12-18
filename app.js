@@ -10845,6 +10845,7 @@ window.applyPresetDateFilter = function(preset) {
 
 function initAssignmentsView(mode) {
     viewMode = mode;
+    window.currentAssignmentsViewMode = mode;
 
     if (typeof updateTipoPresupuestoBadge === 'function') {
         updateTipoPresupuestoBadge();
@@ -13593,7 +13594,14 @@ window.saveTempEdits = function() {
     if (getEditVal('auth-edit-meca-domicilio') !== null) pedidoActivo.domicilio = getEditVal('auth-edit-meca-domicilio');
     if (getEditVal('auth-edit-meca-localidad') !== null) pedidoActivo.localidad = getEditVal('auth-edit-meca-localidad');
     if (getEditVal('auth-edit-meca-cuit') !== null) pedidoActivo.cuit = getEditVal('auth-edit-meca-cuit');
-    if (getEditVal('auth-edit-meca-entrega') !== null) pedidoActivo.fecha_entrega = getEditVal('auth-edit-meca-entrega');
+    if (getEditVal('auth-edit-meca-entrega') !== null) {
+        const entVal = getEditVal('auth-edit-meca-entrega').trim();
+        pedidoActivo.fecha_entrega = entVal;
+        if (entVal) {
+            pedidoActivo.fecha_fin = entVal;
+            pedidoActivo.meca_fecha_fin = entVal;
+        }
+    }
     if (getEditVal('auth-edit-meca-oc-mo') !== null) {
         const valOc = getEditVal('auth-edit-meca-oc-mo').trim();
         pedidoActivo.oc_mano_obra = valOc;
@@ -13692,9 +13700,20 @@ window.saveTempEdits = function() {
     }
 
     // Save reason/observations
+    const obsEditInput = document.getElementById('auth-edit-meca-observaciones');
+    if (obsEditInput !== null) {
+        const obsVal = obsEditInput.value;
+        pedidoActivo.observaciones = obsVal;
+        pedidoActivo.meca_observaciones = obsVal;
+        pedidoActivo.motivo = obsVal;
+    }
     const reasonInput = document.getElementById('auth-reason-input-edit');
     if (reasonInput) {
         pedidoActivo.motivo = reasonInput.value;
+        if (!obsEditInput) {
+            pedidoActivo.observaciones = reasonInput.value;
+            pedidoActivo.meca_observaciones = reasonInput.value;
+        }
     }
 
     // Save condition
@@ -13753,7 +13772,9 @@ window.saveTempEdits = function() {
     }
 
     // Save items from Excel grid if active
-    if (Array.isArray(pedidoItems) && pedidoItems.length > 0) {
+    const authModalGridForSave = document.getElementById('auth-mecanico-excel-container');
+    const isModalEditGridForSave = Boolean(authModalGridForSave && authModalGridForSave.offsetParent !== null && authModalGridForSave.querySelectorAll('.meca-excel-input').length > 0);
+    if (Array.isArray(pedidoItems) && (pedidoItems.length > 0 || isModalEditGridForSave)) {
         if (typeof window.sortPresupuestoItemsTarifario === 'function') {
             pedidoItems = window.sortPresupuestoItemsTarifario(pedidoItems);
         }
@@ -13906,6 +13927,11 @@ window.abrirRobotTransportesEdicion = function() {
 window.guardarModificacionesPedido = async function() {
     if (!pedidoActivo) return;
 
+    // Asegurar que cualquier cambio recién tipeado en la grilla Excel esté reflejado en pedidoItems antes de guardar
+    if (typeof window.recalcMecaExcelAll === 'function') {
+        try { window.recalcMecaExcelAll(); } catch(e) {}
+    }
+
     saveTempEdits();
 
     // Validaciones y fallbacks de campos para Presupuestos Mecánicos/Eléctricos
@@ -13914,13 +13940,26 @@ window.guardarModificacionesPedido = async function() {
     const isMec = tipoStr.includes('mecánico') || tipoStr.includes('mecanico');
     const isExcel = isElec || isMec;
 
-    const defaultDate = (pedidoActivo.fecha ? String(pedidoActivo.fecha).split('T')[0] : (typeof getLocalCurrentDateTimeStr === 'function' ? getLocalCurrentDateTimeStr().split('T')[0] : new Date().toISOString().split('T')[0]));
+    const toYmd = (val) => {
+        if (!val) return '';
+        const s = String(val).trim().split('T')[0].split(' ')[0];
+        if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+        const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+        if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+        return '';
+    };
+
+    const defaultDate = toYmd(pedidoActivo.fecha) || (typeof getLocalCurrentDateTimeStr === 'function' ? getLocalCurrentDateTimeStr().split('T')[0] : new Date().toISOString().split('T')[0]);
     if (!pedidoActivo.meca_proveedor) pedidoActivo.meca_proveedor = pedidoActivo.proveedor || 'SG MONTAJES SRL';
-    if (!pedidoActivo.meca_fecha_oferta) pedidoActivo.meca_fecha_oferta = pedidoActivo.fecha_oferta || defaultDate;
+    if (!pedidoActivo.meca_fecha_oferta) pedidoActivo.meca_fecha_oferta = toYmd(pedidoActivo.fecha_oferta) || defaultDate;
     if (!pedidoActivo.meca_validez) pedidoActivo.meca_validez = pedidoActivo.validez || '5 días';
-    if (!pedidoActivo.meca_fecha_inicio) pedidoActivo.meca_fecha_inicio = pedidoActivo.fecha_inicio || defaultDate;
+    if (!pedidoActivo.meca_fecha_inicio) pedidoActivo.meca_fecha_inicio = toYmd(pedidoActivo.fecha_inicio) || defaultDate;
     if (!pedidoActivo.meca_duracion) pedidoActivo.meca_duracion = pedidoActivo.duracion || '1 días';
-    if (!pedidoActivo.meca_fecha_fin) pedidoActivo.meca_fecha_fin = pedidoActivo.fecha_fin || pedidoActivo.fecha_entrega || defaultDate;
+    const normFin = toYmd(pedidoActivo.meca_fecha_fin) || toYmd(pedidoActivo.fecha_fin) || toYmd(pedidoActivo.fecha_entrega);
+    if (normFin) {
+        pedidoActivo.meca_fecha_fin = normFin;
+        pedidoActivo.fecha_fin = normFin;
+    }
 
     if (isExcel) {
         const denominacion = (pedidoActivo.meca_denominacion || pedidoActivo.denominacion || pedidoActivo.motivo || '').trim();
@@ -13933,23 +13972,6 @@ window.guardarModificacionesPedido = async function() {
         if (!cliente) {
             showToast('El campo cliente es obligatorio.', 'error');
             return;
-        }
-
-        // Validaciones estrictas de fechas solo para Presupuesto Mecánico si fueron especificadas
-        if (isMec) {
-            const fechaOferta = (pedidoActivo.meca_fecha_oferta || '').trim();
-            const fechaInicio = (pedidoActivo.meca_fecha_inicio || '').trim();
-            const fechaFin = (pedidoActivo.meca_fecha_fin || '').trim();
-
-            if (fechaInicio && fechaOferta && fechaInicio < fechaOferta) {
-                showToast('La "Fecha estimada de Inicio" no puede ser anterior a la "Fecha de Oferta".', 'error');
-                return;
-            }
-
-            if (fechaInicio && fechaFin && fechaFin <= fechaInicio) {
-                showToast('El "Plazo Máximo de Finalización" debe ser obligatoriamente mayor a la "Fecha estimada de Inicio".', 'error');
-                return;
-            }
         }
     }
 
@@ -14033,7 +14055,14 @@ window.guardarModificacionesPedido = async function() {
     realOrder.deposito_nombre = pedidoActivo.deposito_nombre;
     realOrder.transporte_id = pedidoActivo.transporte_id;
     realOrder.transporte_nombre = pedidoActivo.transporte_nombre;
-    realOrder.motivo = pedidoActivo.motivo;
+    const obsVal = (pedidoActivo.observaciones !== undefined && pedidoActivo.observaciones !== null)
+        ? String(pedidoActivo.observaciones)
+        : ((pedidoActivo.meca_observaciones !== undefined && pedidoActivo.meca_observaciones !== null)
+            ? String(pedidoActivo.meca_observaciones)
+            : String(pedidoActivo.motivo || ''));
+    realOrder.observaciones = obsVal;
+    realOrder.meca_observaciones = obsVal;
+    realOrder.motivo = obsVal;
     realOrder.moneda_id = pedidoActivo.moneda_id || (pedidoActivo.moneda === 'USD' ? 2 : 1);
     realOrder.moneda = pedidoActivo.moneda || (realOrder.moneda_id === 2 ? 'USD' : 'ARS');
     realOrder.cotizacion = pedidoActivo.cotizacion || pedidoActivo.cotizacion_materiales || 1450;
@@ -14066,9 +14095,12 @@ window.guardarModificacionesPedido = async function() {
         };
     });
 
+    const pidClean = String(realOrder.id).trim();
     if (typeof window.savePresupuestoItemsCache === 'function') {
-        window.savePresupuestoItemsCache(realOrder.id, realOrder.items);
+        window.savePresupuestoItemsCache(pidClean, realOrder.items);
     }
+    window._presupuestoItemsByPid = window._presupuestoItemsByPid || {};
+    window._presupuestoItemsByPid[pidClean] = JSON.parse(JSON.stringify(realOrder.items));
 
     realOrder.importe = newAmount;
     realOrder.importe_neto = newAmount;
@@ -14081,9 +14113,37 @@ window.guardarModificacionesPedido = async function() {
         btnSave.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Guardando cambios...';
     }
 
+    if (typeof window.markPresupuestoPendingSync === 'function') {
+        window.markPresupuestoPendingSync(realOrder);
+    }
+
+    // Esperar confirmación real de guardado en Supabase antes de cerrar y reabrir el comprobante
+    let supRes = { success: true };
+    if (typeof window.guardarPresupuestoEnSupabase === 'function') {
+        try {
+            supRes = await window.guardarPresupuestoEnSupabase(realOrder, { isNew: false });
+        } catch (errSup) {
+            console.error("Error al guardar presupuesto en Supabase:", errSup);
+            supRes = { success: false, error: errSup };
+        }
+    }
+
+    if (!supRes || !supRes.success) {
+        if (btnSave) {
+            btnSave.disabled = false;
+            btnSave.innerHTML = '<i class="fas fa-save"></i> Guardar Cambios del Presupuesto';
+        }
+        showToast('❌ No se pudieron guardar los cambios en Supabase. Verificá tu conexión e intentá nuevamente.', 'error');
+        return;
+    }
+
+    if (typeof window.clearPresupuestoPendingSync === 'function') {
+        window.clearPresupuestoPendingSync(pidClean);
+    }
+
     saveData();
     pedidoEdicionTemp = null;
-    showToast(`Presupuesto ${pedidoActivo.id} modificado y actualizado con éxito.`, 'success');
+    showToast(`✅ Presupuesto ${realOrder.id} modificado y guardado en Supabase.`, 'success');
     closeModal();
 
     if (typeof renderAssignmentsTable === 'function') {
@@ -14094,13 +14154,6 @@ window.guardarModificacionesPedido = async function() {
             verDetallePedido(realOrder.id);
         }
     }, 120);
-
-    // Sincronización en segundo plano con Supabase para evitar congelamiento de la interfaz
-    if (typeof window.guardarPresupuestoEnSupabase === 'function') {
-        window.guardarPresupuestoEnSupabase(realOrder).catch(errSup => {
-            console.error("Error en segundo plano al guardar presupuesto en Supabase:", errSup);
-        });
-    }
 };
 
 let productoSeleccionadoEdicion = null;
@@ -14803,7 +14856,13 @@ window.verDetallePedido = function(id, explicitMode) {
             setElemText('auth-meca-iva-val', rawCliIva);
             setElemHtml('auth-meca-cuit-val', `<input type="text" id="auth-edit-meca-cuit" value="${rawCliCuit !== '-' ? rawCliCuit : ''}" oninput="saveTempEdits()" style="width: 130px; font-size: 11px; padding: 3px 6px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; font-weight: bold; font-family: monospace;">`);
             setElemHtml('auth-meca-condicion-val', `<input type="text" id="auth-edit-meca-condicion" value="${rawCliCond !== '-' ? rawCliCond : ''}" oninput="saveTempEdits()" style="width: 100%; font-size: 11px; padding: 3px 6px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; font-weight: bold;">`);
-            setElemHtml('auth-meca-entrega-val', `<input type="date" id="auth-edit-meca-entrega" value="${p.fecha_entrega || p.meca_fecha_fin || p.fecha || ''}" oninput="saveTempEdits()" style="width: 120px; font-size: 11px; padding: 3px 6px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; font-weight: bold;">`);
+            const rawEntYmd = (() => {
+                const v = String(p.fecha_entrega || p.meca_fecha_fin || p.fecha_fin || '').trim().split('T')[0].split(' ')[0];
+                if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
+                const m = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+                return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : '';
+            })();
+            setElemHtml('auth-meca-entrega-val', `<input type="date" id="auth-edit-meca-entrega" value="${rawEntYmd}" oninput="saveTempEdits()" style="width: 120px; font-size: 11px; padding: 3px 6px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; font-weight: bold;">`);
             setElemHtml('auth-meca-oc-mo-val', `<input type="text" id="auth-edit-meca-oc-mo" value="${rawOcMo !== '-' ? rawOcMo : ''}" oninput="saveTempEdits()" style="width: 130px; font-size: 11px; padding: 3px 6px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; font-weight: bold; font-family: monospace;">`);
             setElemHtml('auth-meca-oc-mat-val', `<input type="text" id="auth-edit-meca-oc-mat" value="${rawOcMat !== '-' ? rawOcMat : ''}" oninput="saveTempEdits()" style="width: 130px; font-size: 11px; padding: 3px 6px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; font-weight: bold; font-family: monospace;">`);
             const selectPlantaHtml = `
@@ -15025,6 +15084,31 @@ window.verDetallePedido = function(id, explicitMode) {
             if (rejectedBannerHtml) {
                 authMecaContainer.insertAdjacentHTML('afterbegin', rejectedBannerHtml);
             }
+            const escVal = (s) => String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            const editPersVal = escVal(p.meca_personal || p.personal || '');
+            const editExclVal = escVal(p.meca_exclusiones || p.exclusiones || '');
+            const editObsVal = escVal(p.observaciones || p.meca_observaciones || p.motivo || '');
+            authMecaContainer.insertAdjacentHTML('beforeend', `
+                <div style="margin-top: 14px; background: rgba(15, 23, 42, 0.45); border: 1.5px solid rgba(56, 189, 248, 0.35); border-radius: 8px; overflow: hidden; text-align: left;">
+                    <div style="padding: 8px 14px; background: rgba(56, 189, 248, 0.16); border-bottom: 1px solid rgba(56, 189, 248, 0.25); font-size: 12.5px; font-weight: 900; color: #38bdf8; letter-spacing: 0.5px;">
+                        <i class="fas fa-file-contract" style="margin-right: 8px;"></i>PROPUESTA TÉCNICA / COMERCIAL (EDITABLE)
+                    </div>
+                    <div style="padding: 12px 14px; display: grid; gap: 10px;">
+                        <div>
+                            <label style="display: block; font-size: 11px; font-weight: 800; color: #38bdf8; margin-bottom: 4px;">SOLICITUD DE SUPERVISOR</label>
+                            <input type="text" id="auth-edit-meca-personal" value="${editPersVal}" oninput="saveTempEdits()" placeholder="Nombre del supervisor..." style="width: 100%; font-size: 12px; padding: 6px 10px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 5px; font-weight: 600;">
+                        </div>
+                        <div>
+                            <label style="display: block; font-size: 11px; font-weight: 800; color: #38bdf8; margin-bottom: 4px;">INDICAR EXCLUSIONES</label>
+                            <textarea id="auth-edit-meca-exclusiones" oninput="saveTempEdits()" rows="2" placeholder="Exclusiones del trabajo..." style="width: 100%; font-size: 12px; padding: 6px 10px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 5px; font-weight: 600; resize: vertical;">${editExclVal}</textarea>
+                        </div>
+                        <div>
+                            <label style="display: block; font-size: 11px; font-weight: 800; color: #38bdf8; margin-bottom: 4px;">OBSERVACIONES</label>
+                            <textarea id="auth-edit-meca-observaciones" oninput="saveTempEdits()" rows="2" placeholder="Observaciones generales del presupuesto..." style="width: 100%; font-size: 12px; padding: 6px 10px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 5px; font-weight: 600; resize: vertical;">${editObsVal}</textarea>
+                        </div>
+                    </div>
+                </div>
+            `);
             return;
         }
 
@@ -20173,14 +20257,100 @@ if (curPlanta === 'APA') curPlanta = 'APS';
         </div>
     `;
 
-    container.innerHTML = html;
+    container.innerHTML = `<div id="meca-active-items-summary-bar" style="margin-bottom: 10px;"></div>` + html;
     recalcMecaExcelAll();
+};
+
+window.renderResumenItemsActivosGrid = function() {
+    const authModalGrid = document.getElementById('auth-mecanico-excel-container');
+    const isModalEditGridOpen = Boolean(authModalGrid && authModalGrid.offsetParent !== null && authModalGrid.querySelectorAll('.meca-excel-input').length > 0);
+    const scope = isModalEditGridOpen ? authModalGrid : document;
+    const bar = scope.querySelector('#meca-active-items-summary-bar');
+    if (!bar) return;
+
+    const active = (Array.isArray(pedidoItems) ? pedidoItems : []).filter(it => it && (parseFloat(it.cantidad) || 0) > 0);
+    if (active.length === 0) {
+        bar.innerHTML = `<div style="padding: 8px 12px; border-radius: 6px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fde68a; font-size: 11.5px; font-weight: 700;">⚠️ No hay ítems cargados en este presupuesto. Ingresá cantidad en la grilla inferior.</div>`;
+        return;
+    }
+
+    const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const chipsHtml = active.map(it => {
+        const code = String(it.codigo || '').trim();
+        const det = esc(it.detalle || it.descripcion || code);
+        const qty = parseFloat(it.cantidad) || 0;
+        const isUsd = (String(it.moneda || '').toUpperCase() === 'USD' || String(it.moneda || '').toUpperCase() === 'U$D');
+        const subVal = isUsd ? (parseFloat(it.subtotal_usd || it.subtotal || 0)) : (parseFloat(it.subtotal || 0));
+        const subTxt = (isUsd ? 'U$D ' : '$') + subVal.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        return `
+            <span style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px; background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(56, 189, 248, 0.35); color: #f8fafc; font-size: 11px; font-weight: 600;">
+                <span style="font-family: monospace; color: #38bdf8; font-weight: 800;">${esc(code)}</span>
+                <span>${det}</span>
+                <span style="color: #fde047; font-weight: 800;">×${qty}</span>
+                <span style="color: #34d399; font-family: monospace; font-weight: 700;">${subTxt}</span>
+                <button type="button" onclick="event.stopPropagation(); window.quitarItemDelPresupuesto('${esc(code)}')" title="Quitar este ítem del presupuesto (no lo borra del tarifario)" style="background: rgba(239, 68, 68, 0.2); border: 1px solid rgba(239, 68, 68, 0.5); color: #fca5a5; border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 800; cursor: pointer;">✕ Quitar</button>
+            </span>
+        `;
+    }).join('');
+
+    bar.innerHTML = `
+        <div style="padding: 8px 10px; border-radius: 7px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.25);">
+            <div style="font-size: 11px; font-weight: 800; color: #38bdf8; margin-bottom: 6px; text-transform: uppercase;">
+                📋 Ítems cargados en este presupuesto (${active.length}) — clic en "✕ Quitar" para sacar un ítem:
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 6px;">${chipsHtml}</div>
+        </div>
+    `;
+};
+
+window.quitarItemDelPresupuesto = function(code) {
+    if (!code) return;
+    const cleanCode = String(code).trim().toUpperCase();
+
+    // 1. Poner cantidad en vacío/0 en la grilla activa (modal de edición o paso 2)
+    const authModalGrid = document.getElementById('auth-mecanico-excel-container');
+    const isModalEditGridOpen = Boolean(authModalGrid && authModalGrid.offsetParent !== null && authModalGrid.querySelectorAll('.meca-excel-input').length > 0);
+    const scope = isModalEditGridOpen ? authModalGrid : document;
+    scope.querySelectorAll('.meca-excel-input').forEach(inp => {
+        if (String(inp.getAttribute('data-code') || '').trim().toUpperCase() === cleanCode) {
+            inp.value = '';
+            inp.style.background = 'rgba(15, 23, 42, 0.6)';
+            inp.style.borderColor = 'rgba(255, 255, 255, 0.15)';
+            inp.style.color = '#ffffff';
+        }
+    });
+
+    // 2. Removerlo también de pedidoItems y pedidoActivo.items (incluye ítems que ya no estén en el tarifario)
+    if (Array.isArray(pedidoItems)) {
+        pedidoItems = pedidoItems.filter(it => !it || String(it.codigo || '').trim().toUpperCase() !== cleanCode);
+    }
+    if (typeof pedidoActivo !== 'undefined' && pedidoActivo && Array.isArray(pedidoActivo.items)) {
+        pedidoActivo.items = pedidoActivo.items.filter(it => !it || String(it.codigo || '').trim().toUpperCase() !== cleanCode);
+    }
+
+    if (typeof window.recalcMecaExcelAll === 'function') {
+        window.recalcMecaExcelAll();
+    }
+    if (typeof saveTempEdits === 'function' && isModalEditGridOpen) {
+        saveTempEdits();
+    }
+    if (typeof showToast === 'function') {
+        showToast(`Ítem ${cleanCode} quitado del presupuesto.`, 'info');
+    }
 };
 
 window.renderMecanicoExcelGrid = function() {
     const container = document.getElementById('req-mecanico-step2-container');
-    if (container) {
+    if (container && container.offsetParent !== null) {
         renderMecanicoExcelGridInContainer(container, true);
+    }
+    const authEditContainer = document.getElementById('auth-mecanico-excel-container');
+    if (authEditContainer && authEditContainer.offsetParent !== null && authEditContainer.querySelectorAll('.meca-excel-input').length > 0) {
+        if (typeof window.renderModalReportTable === 'function' && typeof pedidoActivo !== 'undefined' && pedidoActivo) {
+            window.renderModalReportTable(pedidoActivo, 'detallado_edit');
+        } else {
+            renderMecanicoExcelGridInContainer(authEditContainer, true);
+        }
     }
     const editContainer = document.getElementById('auth-pedido-detalle-mecanico');
     if (editContainer && editContainer.style.display !== 'none') {
@@ -20479,8 +20649,11 @@ window.recalcMecaExcelRow = function(input) {
     try {
         const code = input.getAttribute('data-code');
         if (!code) return;
-        const priceInput = document.querySelector(`.meca-excel-price-input[data-code="${code}"]`);
-        const qtyInput = document.querySelector(`.meca-excel-input[data-code="${code}"]`);
+        const rowTr = input.closest ? input.closest('tr') : null;
+        const priceInput = (rowTr && rowTr.querySelector('.meca-excel-price-input')) || document.querySelector(`.meca-excel-price-input[data-code="${code}"]`);
+        const qtyInput = input.classList && input.classList.contains('meca-excel-input')
+            ? input
+            : ((rowTr && rowTr.querySelector('.meca-excel-input')) || document.querySelector(`.meca-excel-input[data-code="${code}"]`));
         let isUSD = false;
         if (priceInput && priceInput.hasAttribute('data-currency')) {
             isUSD = (priceInput.getAttribute('data-currency').toUpperCase() === 'USD');
@@ -20492,7 +20665,7 @@ window.recalcMecaExcelRow = function(input) {
         const itemCurrency = isUSD ? 'USD' : 'ARS';
         let price = priceInput ? window.parseArgNumber(priceInput.value) : (input.hasAttribute('data-price') ? window.parseArgNumber(input.getAttribute('data-price')) : 0);
         let curPlanta = '';
-        const reqPlantaSelect = document.getElementById('req-meca-planta');
+        const reqPlantaSelect = document.getElementById('auth-edit-meca-planta') || document.getElementById('req-meca-planta');
         if (reqPlantaSelect && reqPlantaSelect.value) {
             curPlanta = reqPlantaSelect.value.trim().toUpperCase();
             if (curPlanta === 'PPA' || curPlanta === 'APA') curPlanta = 'APS';
@@ -20528,7 +20701,7 @@ window.recalcMecaExcelRow = function(input) {
         }
         const qty = qtyInput ? (parseInt(qtyInput.value.replace(/[^0-9]/g, ''), 10) || 0) : 0;
         const cotizMat = (window.getCotizacionMateriales ? window.getCotizacionMateriales() : 1450) || 1;
-        const totalEl = document.getElementById(`meca-total-${code}`);
+        const totalEl = (rowTr && rowTr.querySelector('[id^="meca-total-"]')) || document.getElementById(`meca-total-${code}`);
 
         if (qtyInput) {
             qtyInput.style.background = (qty > 0 ? 'rgba(234, 179, 8, 0.18)' : 'rgba(15, 23, 42, 0.6)');
@@ -20560,7 +20733,11 @@ window.recalcMecaExcelRow = function(input) {
 };
 
 window.recalcMecaExcelAll = function() {
-    const inputs = document.querySelectorAll('.meca-excel-input');
+    const authModalGrid = document.getElementById('auth-mecanico-excel-container');
+    const isModalEditGridOpen = authModalGrid && authModalGrid.offsetParent !== null && authModalGrid.querySelectorAll('.meca-excel-input').length > 0;
+    const inputs = isModalEditGridOpen
+        ? authModalGrid.querySelectorAll('.meca-excel-input')
+        : document.querySelectorAll('.meca-excel-input');
     if (inputs.length === 0) {
         // Si no hay inputs de grilla en el DOM, no vaciar ni alterar pedidoItems
         return;
@@ -20597,7 +20774,9 @@ window.recalcMecaExcelAll = function() {
     let catalog = getActiveStockCatalog();
 
     if (!isElecBudget && typeof reqTipoPresupuesto !== 'undefined' && reqTipoPresupuesto === 'Mecánico') {
-        const reqPlantaSelect = document.getElementById('req-meca-planta');
+        const reqPlantaSelect = isModalEditGridOpen
+            ? (document.getElementById('auth-edit-meca-planta') || document.getElementById('req-meca-planta'))
+            : document.getElementById('req-meca-planta');
         if (reqPlantaSelect) {
             let curPlanta = (reqPlantaSelect.value || '').trim().toUpperCase();
             if (curPlanta === 'PPA' || curPlanta === 'APA') curPlanta = 'APS';
@@ -20803,6 +20982,10 @@ if (curPlanta === 'APA') curPlanta = 'APS';
         if (!isElecBudget && String(item.codigo).toUpperCase().startsWith('ELE-')) return false;
         return true;
     });
+
+    if (typeof window.renderResumenItemsActivosGrid === 'function') {
+        try { window.renderResumenItemsActivosGrid(); } catch(e) {}
+    }
 
     if (isElecBudget) {
         const subMatTop = document.getElementById('elec-subtotal-materials-total-header');
@@ -23485,11 +23668,11 @@ window.cambiarModoVistaFacturacion = function(mode) {
 };
 
 window.renderFacturacionTable = function() {
-    viewMode = 'Facturacion';
-    window.currentAssignmentsViewMode = 'Facturacion';
     const tbody = document.getElementById('facturacion-table-tbody');
     const cardsContainer = document.getElementById('facturacion-cards-container');
     if (!tbody && !cardsContainer) return;
+    viewMode = 'Facturacion';
+    window.currentAssignmentsViewMode = 'Facturacion';
 
     if (typeof updateTipoPresupuestoBadge === 'function') {
         updateTipoPresupuestoBadge();
@@ -26202,7 +26385,7 @@ window.recalcularPreciosPorPlanta = function() {
 // versiones y datos automáticamente, incluso si nunca recargan la página.
 // ====================================================================
 
-window.CURRENT_APP_VERSION = '581';
+window.CURRENT_APP_VERSION = '590';
 window.PAGE_LOADED_AT = Date.now();
 window._lastAppUpdateTs = new Date().toISOString();
 window._updateBannerDismissedUntil = 0;
