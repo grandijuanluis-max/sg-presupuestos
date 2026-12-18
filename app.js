@@ -1158,6 +1158,27 @@ window.savePresupuestoItemsCache = function(pid, items) {
     }
 };
 
+window.invalidatePresupuestoItemsCache = function(pid) {
+    if (!pid) return;
+    const key = String(pid).trim();
+    if (!_inMemoryItemsCache) {
+        try {
+            _inMemoryItemsCache = JSON.parse(localStorage.getItem('PRESUPUESTOS_ITEMS_CACHE_V4') || '{}');
+        } catch(e) {
+            _inMemoryItemsCache = {};
+        }
+    }
+    if (_inMemoryItemsCache && _inMemoryItemsCache[key]) {
+        delete _inMemoryItemsCache[key];
+        try {
+            localStorage.setItem('PRESUPUESTOS_ITEMS_CACHE_V4', JSON.stringify(_inMemoryItemsCache));
+        } catch(e) {}
+    }
+    if (window._presupuestoItemsByPid && window._presupuestoItemsByPid[key]) {
+        delete window._presupuestoItemsByPid[key];
+    }
+};
+
 let _inMemoryFactCache = null;
 let _saveFactCacheTimer = null;
 
@@ -1382,6 +1403,19 @@ window.mergeRemotePresupuestosConLocal = function(remoteRows, existingPedidosMap
         }
         const localP = (entry && entry.pedido) ? entry.pedido : (existingPedidosMap ? existingPedidosMap[pid] : null);
         if (localP) {
+            const remoteP = mergedById[pid];
+            // Protección anti-sobrescritura: nunca pisar un presupuesto remoto de otro operador o cliente distinto
+            if (remoteP) {
+                const sameOperador = String(remoteP.operador || '').trim().toLowerCase() === String(localP.operador || '').trim().toLowerCase();
+                const sameCliente = String(remoteP.cliente_nombre || '').trim().toUpperCase() === String(localP.cliente_nombre || '').trim().toUpperCase();
+                if (!sameOperador || !sameCliente) {
+                    console.warn(`🛡️ Protección anti-sobrescritura: descartando pendiente local de ${pid} porque en Supabase pertenece a otro presupuesto (${remoteP.operador} / ${remoteP.cliente_nombre}).`);
+                    if (typeof window.clearPresupuestoPendingSync === 'function') {
+                        window.clearPresupuestoPendingSync(pid);
+                    }
+                    return;
+                }
+            }
             mergedById[pid] = JSON.parse(JSON.stringify(localP));
             if (orderList.indexOf(pid) === -1) {
                 orderList.unshift(pid);
@@ -1389,7 +1423,7 @@ window.mergeRemotePresupuestosConLocal = function(remoteRows, existingPedidosMap
             if (typeof window.guardarPresupuestoEnSupabase === 'function' && !window._retryingPendingPids?.[pid]) {
                 window._retryingPendingPids = window._retryingPendingPids || {};
                 window._retryingPendingPids[pid] = true;
-                Promise.resolve(window.guardarPresupuestoEnSupabase(mergedById[pid]))
+                Promise.resolve(window.guardarPresupuestoEnSupabase(mergedById[pid], { isNew: !remoteP }))
                     .finally(() => { if (window._retryingPendingPids) delete window._retryingPendingPids[pid]; });
             }
         }
@@ -2523,40 +2557,41 @@ function initSupabaseSync(callback) {
         window.syncPresupuestoItemsFromSupabase = syncPresupuestoItemsFromSupabase;
 
         try {
-            // Paginación en paralelo: Supabase / PostgREST limita las respuestas a 1000 filas por consulta
+            // Paginación completa dinámica: Supabase / PostgREST limita las respuestas a 1000 filas por consulta
             let allItems = [];
             try {
-                const [res1, res2] = await Promise.all([
-                    client.from('presupuesto_items').select('*').order('id', { ascending: true }).range(0, 999),
-                    client.from('presupuesto_items').select('*').order('id', { ascending: true }).range(1000, 1999)
-                ]);
-                if (res1 && !res1.error && Array.isArray(res1.data)) allItems = allItems.concat(res1.data);
-                if (res2 && !res2.error && Array.isArray(res2.data)) allItems = allItems.concat(res2.data);
-                if (res2 && res2.data && res2.data.length === 1000) {
-                    const res3 = await client.from('presupuesto_items').select('*').order('id', { ascending: true }).range(2000, 2999);
-                    if (res3 && !res3.error && Array.isArray(res3.data)) allItems = allItems.concat(res3.data);
+                let offset = 0;
+                const pageSize = 1000;
+                while (offset < 50000) {
+                    const res = await client
+                        .from('presupuesto_items')
+                        .select('*')
+                        .order('id', { ascending: true })
+                        .range(offset, offset + pageSize - 1);
+                    if (!res || res.error || !Array.isArray(res.data)) break;
+                    allItems = allItems.concat(res.data);
+                    if (res.data.length < pageSize) break;
+                    offset += pageSize;
                 }
             } catch(sdkErr) {
                 console.warn("Aviso SDK paginación presupuesto_items:", sdkErr);
             }
 
-            // Fallback REST directo con headers Range en paralelo si el SDK no trajo datos
+            // Fallback REST directo con paginación dinámica completa si el SDK no trajo datos
             if (allItems.length === 0) {
                 try {
                     const config = (typeof getSupabaseConfig === 'function') ? getSupabaseConfig() : { url: 'https://amkkuwgatjcbiyrykuoy.supabase.co', anonKey: 'sb_publishable_I5bemh3YRuiTNkMzWyCA3A_D_aqFlNJ' };
-                    const headers1 = { 'apikey': config.anonKey, 'Authorization': `Bearer ${config.anonKey}`, 'Range': '0-999' };
-                    const headers2 = { 'apikey': config.anonKey, 'Authorization': `Bearer ${config.anonKey}`, 'Range': '1000-1999' };
-                    const [resp1, resp2] = await Promise.all([
-                        fetch(`${config.url}/rest/v1/presupuesto_items?order=id.asc`, { headers: headers1 }),
-                        fetch(`${config.url}/rest/v1/presupuesto_items?order=id.asc`, { headers: headers2 })
-                    ]);
-                    if (resp1.ok) {
-                        const d1 = await resp1.json();
-                        if (Array.isArray(d1)) allItems = allItems.concat(d1);
-                    }
-                    if (resp2.ok) {
-                        const d2 = await resp2.json();
-                        if (Array.isArray(d2)) allItems = allItems.concat(d2);
+                    let offset = 0;
+                    const pageSize = 1000;
+                    while (offset < 50000) {
+                        const headers = { 'apikey': config.anonKey, 'Authorization': `Bearer ${config.anonKey}`, 'Range': `${offset}-${offset + pageSize - 1}` };
+                        const resp = await fetch(`${config.url}/rest/v1/presupuesto_items?order=id.asc`, { headers: headers, cache: 'no-store' });
+                        if (!resp.ok) break;
+                        const chunk = await resp.json();
+                        if (!Array.isArray(chunk) || chunk.length === 0) break;
+                        allItems = allItems.concat(chunk);
+                        if (chunk.length < pageSize) break;
+                        offset += pageSize;
                     }
                 } catch(restErr) {
                     console.warn("Aviso REST paginación presupuesto_items:", restErr);
@@ -3069,20 +3104,42 @@ function initSupabaseSync(callback) {
                             console.log("🗑️ Presupuesto " + delId + " eliminado automáticamente en tiempo real.");
                         } else if (payload.eventType === 'INSERT' && payload.new) {
                             const newP = payload.new;
-                            const exists = (appData.pedidos || []).find(function(p) { return String(p.id) === String(newP.id); });
+                            const newPid = String(newP.id || '').trim();
+                            const exists = (appData.pedidos || []).find(function(p) { return String(p.id).trim() === newPid; });
                             if (!exists) {
-                                appData.pedidos.push(newP);
+                                appData.pedidos.unshift(newP);
                                 normalizePresupuestosRubro(appData.pedidos);
+                                if (typeof window.invalidatePresupuestoItemsCache === 'function') {
+                                    window.invalidatePresupuestoItemsCache(newPid);
+                                }
                                 try { localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appData)); } catch(e) {}
                                 if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
                                 if (typeof window.renderFacturacionTable === 'function') window.renderFacturacionTable();
+                                if (typeof window.fetchPresupuestoItemsDirect === 'function') {
+                                    setTimeout(function() { window.fetchPresupuestoItemsDirect(newPid).catch(function() {}); }, 400);
+                                }
                             }
                         } else if (payload.eventType === 'UPDATE' && payload.new) {
                             const updatedP = payload.new;
-                            const idx = (appData.pedidos || []).findIndex(function(p) { return String(p.id) === String(updatedP.id); });
+                            const updPid = String(updatedP.id || '').trim();
+                            const idx = (appData.pedidos || []).findIndex(function(p) { return String(p.id).trim() === updPid; });
                             if (idx !== -1) {
-                                appData.pedidos[idx] = Object.assign({}, appData.pedidos[idx], updatedP);
+                                const prevP = appData.pedidos[idx];
+                                const contentChanged = (
+                                    Number(prevP.importe_neto || 0) !== Number(updatedP.importe_neto || 0) ||
+                                    String(prevP.denominacion || '') !== String(updatedP.denominacion || '') ||
+                                    String(prevP.cliente_nombre || '') !== String(updatedP.cliente_nombre || '')
+                                );
+                                appData.pedidos[idx] = Object.assign({}, prevP, updatedP);
                                 normalizePresupuestosRubro(appData.pedidos);
+                                if (contentChanged) {
+                                    if (typeof window.invalidatePresupuestoItemsCache === 'function') {
+                                        window.invalidatePresupuestoItemsCache(updPid);
+                                    }
+                                    if (typeof window.fetchPresupuestoItemsDirect === 'function') {
+                                        setTimeout(function() { window.fetchPresupuestoItemsDirect(updPid).catch(function() {}); }, 300);
+                                    }
+                                }
                                 try { localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appData)); } catch(e) {}
                                 if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
                                 if (typeof window.renderFacturacionTable === 'function') window.renderFacturacionTable();
@@ -3594,6 +3651,7 @@ window.buildPresupuestoSupabaseRow = function(p) {
     const finVal = String(p.meca_fecha_fin || p.fecha_fin || '').trim();
     const personalVal = String(p.meca_personal || p.personal || '').trim();
     const exclusionesVal = String(p.meca_exclusiones || p.exclusiones || '').trim();
+    const observacionesVal = String(p.observaciones || p.meca_observaciones || p.motivo || '').trim();
     const plantaVal = String(p.meca_planta || p.planta || 'VGG').trim().toUpperCase();
     const provVal = String(p.meca_proveedor || p.proveedor || 'SG MONTAJES SRL').trim();
     const nroOcVal = String(p.meca_nro_oc || p.nro_oc || '').trim();
@@ -3624,7 +3682,8 @@ window.buildPresupuestoSupabaseRow = function(p) {
         fecha_fin: finVal,
         propuesta: propuestaVal,
         personal: personalVal,
-        exclusiones: exclusionesVal
+        exclusiones: exclusionesVal,
+        observaciones: observacionesVal
     };
 };
 
@@ -3716,15 +3775,213 @@ window.resolveItemSubrubro = function(it, tipoPresupuesto = '') {
     return 'Materiales y Equipos';
 };
 
-window.guardarPresupuestoEnSupabase = async function(p) {
+window._isSupabaseUniqueConflict = function(err, statusCode, bodyText) {
+    if (statusCode === 409) return true;
+    const code = String((err && (err.code || err.status)) || '');
+    const msg = String((err && (err.message || err.details || err.hint)) || '') + ' ' + String(bodyText || '');
+    const low = msg.toLowerCase();
+    return code === '23505' || code === '409' || low.includes('23505') || low.includes('duplicate key') || low.includes('already exists') || low.includes('unique constraint');
+};
+
+window.obtenerMaxNumeroPresupuestoRemoto = async function(rubroPrefix) {
+    const prefix = String(rubroPrefix || '101-MEC').trim();
+    const regex = new RegExp(`^${prefix}-(\\d+)`);
+    let maxLocal = 0;
+    if (typeof appData !== 'undefined' && appData && Array.isArray(appData.pedidos)) {
+        appData.pedidos.forEach(p => {
+            const m = String((p && p.id) || '').match(regex);
+            if (m) {
+                const n = parseInt(m[1], 10);
+                if (!isNaN(n) && n > maxLocal) maxLocal = n;
+            }
+        });
+    }
+
+    let maxRemote = 0;
+    let remoteOk = false;
+    const client = (typeof getDbClient === 'function') ? getDbClient() : null;
+
+    // 1. Intentar leer todos los IDs de este rubro directamente desde Supabase SDK (paginado)
+    if (client) {
+        try {
+            let offset = 0;
+            const pageSize = 1000;
+            while (offset < 50000) {
+                const { data, error } = await client
+                    .from('presupuestos')
+                    .select('id')
+                    .like('id', `${prefix}-%`)
+                    .order('id', { ascending: true })
+                    .range(offset, offset + pageSize - 1);
+                if (error) {
+                    remoteOk = false;
+                    break;
+                }
+                remoteOk = true;
+                if (!Array.isArray(data) || data.length === 0) break;
+                data.forEach(r => {
+                    const m = String((r && r.id) || '').match(regex);
+                    if (m) {
+                        const n = parseInt(m[1], 10);
+                        if (!isNaN(n) && n > maxRemote) maxRemote = n;
+                    }
+                });
+                if (data.length < pageSize) break;
+                offset += pageSize;
+            }
+        } catch(e) {
+            remoteOk = false;
+        }
+    }
+
+    // 2. Fallback REST directo si el SDK falló o no estaba disponible
+    if (!remoteOk) {
+        try {
+            const config = (typeof getSupabaseConfig === 'function') ? getSupabaseConfig() : { url: 'https://amkkuwgatjcbiyrykuoy.supabase.co', anonKey: 'sb_publishable_I5bemh3YRuiTNkMzWyCA3A_D_aqFlNJ' };
+            let offset = 0;
+            const pageSize = 1000;
+            while (offset < 50000) {
+                const resp = await fetch(`${config.url}/rest/v1/presupuestos?select=id&id=like.${encodeURIComponent(prefix + '-*')}&order=id.asc`, {
+                    headers: {
+                        'apikey': config.anonKey,
+                        'Authorization': `Bearer ${config.anonKey}`,
+                        'Range': `${offset}-${offset + pageSize - 1}`
+                    },
+                    cache: 'no-store'
+                });
+                if (!resp.ok) {
+                    remoteOk = false;
+                    break;
+                }
+                remoteOk = true;
+                const data = await resp.json();
+                if (!Array.isArray(data) || data.length === 0) break;
+                data.forEach(r => {
+                    const m = String((r && r.id) || '').match(regex);
+                    if (m) {
+                        const n = parseInt(m[1], 10);
+                        if (!isNaN(n) && n > maxRemote) maxRemote = n;
+                    }
+                });
+                if (data.length < pageSize) break;
+                offset += pageSize;
+            }
+        } catch(e) {
+            remoteOk = false;
+        }
+    }
+
+    const bestMax = Math.max(maxRemote, maxLocal);
+    return {
+        ok: remoteOk,
+        maxRemote,
+        maxLocal,
+        nextCounter: bestMax + 1
+    };
+};
+
+window.reservarIdAtomicoEnSupabase = async function(rubroPrefix) {
+    const prefix = String(rubroPrefix || '101-MEC').trim();
+    const client = (typeof getDbClient === 'function') ? getDbClient() : null;
+
+    // 1. Intentar RPC atómica en PostgreSQL (pg_advisory_xact_lock + FOR UPDATE: 100% inmune a concurrencia simultánea)
+    if (client && typeof client.rpc === 'function') {
+        try {
+            const { data, error } = await client.rpc('obtener_siguiente_id_presupuesto', { p_prefijo: prefix });
+            if (!error && typeof data === 'string' && data.startsWith(prefix + '-')) {
+                console.log(`🔒 [RPC Atómica] Número reservado exclusivamente por PostgreSQL: ${data}`);
+                return { ok: true, id: data.trim(), source: 'rpc_sdk' };
+            }
+        } catch(e) {}
+    }
+
+    // 2. Fallback REST directo a la misma RPC atómica
+    try {
+        const config = (typeof getSupabaseConfig === 'function') ? getSupabaseConfig() : { url: 'https://amkkuwgatjcbiyrykuoy.supabase.co', anonKey: 'sb_publishable_I5bemh3YRuiTNkMzWyCA3A_D_aqFlNJ' };
+        const resp = await fetch(`${config.url}/rest/v1/rpc/obtener_siguiente_id_presupuesto`, {
+            method: 'POST',
+            headers: {
+                'apikey': config.anonKey,
+                'Authorization': `Bearer ${config.anonKey}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ p_prefijo: prefix }),
+            cache: 'no-store'
+        });
+        if (resp.ok) {
+            const data = await resp.json();
+            if (typeof data === 'string' && data.startsWith(prefix + '-')) {
+                console.log(`🔒 [RPC REST Atómica] Número reservado exclusivamente por PostgreSQL: ${data}`);
+                return { ok: true, id: data.trim(), source: 'rpc_rest' };
+            }
+        }
+    } catch(e) {}
+
+    return { ok: false };
+};
+
+window.crearPresupuestoSeguroEnSupabase = async function(newPedido, rubroPrefix) {
+    if (!newPedido) return { success: false, error: 'Sin datos de presupuesto' };
+    const prefix = String(rubroPrefix || (newPedido.tipo_presupuesto === 'Mecánico' ? '101-MEC' : '102-ELEC')).trim();
+    const MAX_ATTEMPTS = 25;
+    let lastTriedNum = 0;
+
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        let candidateId = '';
+        let remoteReachable = false;
+
+        // Primero intentar reserva atómica del lado del servidor (PostgreSQL RPC)
+        if (typeof window.reservarIdAtomicoEnSupabase === 'function') {
+            const rpcRes = await window.reservarIdAtomicoEnSupabase(prefix);
+            if (rpcRes && rpcRes.ok && rpcRes.id) {
+                candidateId = rpcRes.id;
+                remoteReachable = true;
+                const mRpc = candidateId.match(new RegExp(`^${prefix}-(\\d+)`));
+                if (mRpc) lastTriedNum = Math.max(lastTriedNum, parseInt(mRpc[1], 10));
+            }
+        }
+
+        // Fallback seguro: consultar el máximo remoto en Supabase + INSERT estricto con reintento ante 23505/409
+        if (!candidateId) {
+            const lookup = await window.obtenerMaxNumeroPresupuestoRemoto(prefix);
+            remoteReachable = lookup.ok;
+            let candidateNum = Math.max(lookup.nextCounter || 1, lastTriedNum + 1);
+            lastTriedNum = candidateNum;
+            candidateId = `${prefix}-${String(candidateNum).padStart(4, '0')}`;
+        }
+
+        newPedido.id = candidateId;
+
+        const saveRes = await window.guardarPresupuestoEnSupabase(newPedido, { isNew: true });
+        if (saveRes && saveRes.success) {
+            return { success: true, id: candidateId, attempts: attempt };
+        }
+        if (saveRes && saveRes.conflict) {
+            console.warn(`🛡️ [Anti-Colisión] El número ${candidateId} ya fue tomado por otro usuario (intento ${attempt}/${MAX_ATTEMPTS}). Reasignando al siguiente correlativo libre...`);
+            continue;
+        }
+        return {
+            success: false,
+            offline: !remoteReachable,
+            error: (saveRes && saveRes.error) || 'No se pudo confirmar el alta en la base de datos'
+        };
+    }
+
+    return { success: false, conflict: true, error: 'Se agotaron los reintentos por alta concurrencia. Intentá nuevamente.' };
+};
+
+window.guardarPresupuestoEnSupabase = async function(p, options = {}) {
     if (!p || !p.id) return { success: false, error: 'No presupuesto data' };
+    const isNew = Boolean(options && options.isNew);
 
     let uploadedSuccessfully = false;
+    let conflictDetected = false;
+    let lastError = null;
     const client = (typeof getDbClient === 'function') ? getDbClient() : null;
     const row = window.buildPresupuestoSupabaseRow(p);
 
-    // 0. Cachear items localmente de inmediato de forma incondicional
-    if (Array.isArray(p.items) && p.items.length > 0) {
+    // 0. Para ediciones existentes, cachear items localmente de inmediato; para nuevos, recién al confirmar el ID único en Supabase
+    if (!isNew && Array.isArray(p.items) && p.items.length > 0) {
         try {
             if (typeof window.savePresupuestoItemsCache === 'function') {
                 window.savePresupuestoItemsCache(p.id, p.items);
@@ -3781,43 +4038,82 @@ window.guardarPresupuestoEnSupabase = async function(p) {
         });
     };
 
+    const buildBasicRow = () => ({
+        id: row.id,
+        fecha: row.fecha,
+        tipo_presupuesto: row.tipo_presupuesto,
+        cliente_id: row.cliente_id,
+        cliente_nombre: row.cliente_nombre,
+        importe_neto: row.importe_neto,
+        estado: row.estado,
+        nro_oc: row.nro_oc,
+        nro_ot: row.nro_ot,
+        denominacion: row.denominacion,
+        planta: row.planta,
+        proveedor: row.proveedor,
+        operador: row.operador || 'admin'
+    });
+
     // CAPA 1: Cliente SDK de Supabase (si está disponible)
     if (client) {
         try {
-            let { error: presError } = await client.from('presupuestos').upsert([row], { onConflict: 'id' });
+            let presResult = isNew
+                ? await client.from('presupuestos').insert([row])
+                : await client.from('presupuestos').upsert([row], { onConflict: 'id' });
+            let presError = presResult ? presResult.error : null;
+
             if (!presError) {
                 uploadedSuccessfully = true;
-                console.log("☁️ Supabase SDK: Presupuesto " + row.id + " guardado con éxito.");
+                console.log(`☁️ Supabase SDK: Presupuesto ${row.id} ${isNew ? 'insertado (INSERT estricto)' : 'actualizado'} con éxito.`);
+            } else if (isNew && window._isSupabaseUniqueConflict(presError, presResult && presResult.status, '')) {
+                conflictDetected = true;
+                lastError = presError;
+                console.warn(`⚠️ Conflicto de ID único en SDK para ${row.id}:`, presError);
             } else {
+                lastError = presError;
                 console.warn("Aviso SDK Supabase al guardar presupuesto:", presError);
                 try {
-                    const basicRow = {
-                        id: row.id,
-                        fecha: row.fecha,
-                        tipo_presupuesto: row.tipo_presupuesto,
-                        cliente_id: row.cliente_id,
-                        cliente_nombre: row.cliente_nombre,
-                        importe_neto: row.importe_neto,
-                        estado: row.estado,
-                        nro_oc: row.nro_oc,
-                        nro_ot: row.nro_ot,
-                        denominacion: row.denominacion,
-                        planta: row.planta,
-                        proveedor: row.proveedor,
-                        operador: row.operador || 'admin'
-                    };
-                    const { error: retryError } = await client.from('presupuestos').upsert([basicRow], { onConflict: 'id' });
-                    if (!retryError) {
+                    // Fallback 1: omitir 'observaciones' si la columna aún no fue agregada en Supabase (preserva todos los demás campos)
+                    const rowNoObs = Object.assign({}, row);
+                    delete rowNoObs.observaciones;
+                    const noObsRes = isNew
+                        ? await client.from('presupuestos').insert([rowNoObs])
+                        : await client.from('presupuestos').upsert([rowNoObs], { onConflict: 'id' });
+                    const noObsError = noObsRes ? noObsRes.error : null;
+                    if (!noObsError) {
                         uploadedSuccessfully = true;
-                        console.log("☁️ Supabase SDK (fallback básico): Presupuesto " + row.id + " guardado con éxito.");
+                        console.log("☁️ Supabase SDK (sin columna observaciones): Presupuesto " + row.id + " guardado con éxito.");
+                    } else if (isNew && window._isSupabaseUniqueConflict(noObsError, noObsRes && noObsRes.status, '')) {
+                        conflictDetected = true;
+                        lastError = noObsError;
+                    } else {
+                        const basicRow = buildBasicRow();
+                        const retryRes = isNew
+                            ? await client.from('presupuestos').insert([basicRow])
+                            : await client.from('presupuestos').upsert([basicRow], { onConflict: 'id' });
+                        const retryError = retryRes ? retryRes.error : null;
+                        if (!retryError) {
+                            uploadedSuccessfully = true;
+                            console.log("☁️ Supabase SDK (fallback básico): Presupuesto " + row.id + " guardado con éxito.");
+                        } else if (isNew && window._isSupabaseUniqueConflict(retryError, retryRes && retryRes.status, '')) {
+                            conflictDetected = true;
+                            lastError = retryError;
+                        }
                     }
                 } catch(eRetry) {}
             }
 
-            // Guardar items de forma desacoplada para garantizar que SIEMPRE se sincronicen
-            if (Array.isArray(p.items) && p.items.length > 0) {
+            // Si hubo conflicto de clave primaria en un alta nueva, NO tocar presupuesto_items bajo ningún concepto
+            if (conflictDetected) {
+                return { success: false, conflict: true, error: lastError };
+            }
+
+            // Guardar items SOLO si la cabecera del presupuesto se guardó con éxito (o si es edición existente)
+            if (uploadedSuccessfully && Array.isArray(p.items) && p.items.length > 0) {
                 try {
-                    await client.from('presupuesto_items').delete().eq('presupuesto_id', String(p.id).trim());
+                    if (!isNew) {
+                        await client.from('presupuesto_items').delete().eq('presupuesto_id', String(p.id).trim());
+                    }
                     const upRes = await client.from('presupuesto_items').upsert(buildItemRows(true), { onConflict: 'id' });
                     if (upRes && upRes.error) {
                         // Si falla porque no existe la columna moneda en Supabase, reintentar sin moneda
@@ -3829,15 +4125,22 @@ window.guardarPresupuestoEnSupabase = async function(p) {
                 }
             }
         } catch(sdkErr) {
+            lastError = sdkErr;
             console.warn("Excepción en SDK Supabase:", sdkErr);
         }
     }
 
     // CAPA 2: Petición Fetch REST Directa a Supabase (Funciona nativamente en cualquier navegador sin depender del SDK)
-    if (!uploadedSuccessfully) {
+    if (!uploadedSuccessfully && !conflictDetected) {
         try {
             const config = (typeof getSupabaseConfig === 'function') ? getSupabaseConfig() : { url: 'https://amkkuwgatjcbiyrykuoy.supabase.co', anonKey: 'sb_publishable_I5bemh3YRuiTNkMzWyCA3A_D_aqFlNJ' };
-            const headers = {
+            const headersPres = {
+                'apikey': config.anonKey,
+                'Authorization': `Bearer ${config.anonKey}`,
+                'Content-Type': 'application/json',
+                'Prefer': isNew ? 'return=representation' : 'resolution=merge-duplicates'
+            };
+            const headersItems = {
                 'apikey': config.anonKey,
                 'Authorization': `Bearer ${config.anonKey}`,
                 'Content-Type': 'application/json',
@@ -3846,52 +4149,70 @@ window.guardarPresupuestoEnSupabase = async function(p) {
 
             let presRes = await fetch(`${config.url}/rest/v1/presupuestos`, {
                 method: 'POST',
-                headers: headers,
+                headers: headersPres,
                 body: JSON.stringify([row])
             });
 
             if (!presRes.ok) {
-                console.warn("Aviso REST Supabase al guardar presupuesto:", await presRes.text());
-                const basicRow = {
-                    id: row.id,
-                    fecha: row.fecha,
-                    tipo_presupuesto: row.tipo_presupuesto,
-                    cliente_id: row.cliente_id,
-                    cliente_nombre: row.cliente_nombre,
-                    importe_neto: row.importe_neto,
-                    estado: row.estado,
-                    nro_oc: row.nro_oc,
-                    nro_ot: row.nro_ot,
-                    denominacion: row.denominacion,
-                    planta: row.planta,
-                    proveedor: row.proveedor,
-                    operador: row.operador || 'admin'
-                };
-                let retryRes = await fetch(`${config.url}/rest/v1/presupuestos`, {
+                const errText = await presRes.text();
+                if (isNew && window._isSupabaseUniqueConflict(null, presRes.status, errText)) {
+                    conflictDetected = true;
+                    lastError = errText;
+                    console.warn(`⚠️ Conflicto de ID único en REST para ${row.id}:`, errText);
+                    return { success: false, conflict: true, error: errText };
+                }
+                lastError = errText;
+                console.warn("Aviso REST Supabase al guardar presupuesto:", errText);
+                const rowNoObs = Object.assign({}, row);
+                delete rowNoObs.observaciones;
+                let noObsRes = await fetch(`${config.url}/rest/v1/presupuestos`, {
                     method: 'POST',
-                    headers: headers,
-                    body: JSON.stringify([basicRow])
+                    headers: headersPres,
+                    body: JSON.stringify([rowNoObs])
                 });
-                if (retryRes.ok) {
+                if (noObsRes.ok) {
                     uploadedSuccessfully = true;
-                    console.log("☁️ Supabase REST (fallback básico): Presupuesto " + row.id + " guardado con éxito.");
+                    console.log("☁️ Supabase REST (sin columna observaciones): Presupuesto " + row.id + " guardado con éxito.");
+                } else {
+                    const noObsErrText = await noObsRes.text();
+                    if (isNew && window._isSupabaseUniqueConflict(null, noObsRes.status, noObsErrText)) {
+                        return { success: false, conflict: true, error: noObsErrText };
+                    }
+                    const basicRow = buildBasicRow();
+                    let retryRes = await fetch(`${config.url}/rest/v1/presupuestos`, {
+                        method: 'POST',
+                        headers: headersPres,
+                        body: JSON.stringify([basicRow])
+                    });
+                    if (retryRes.ok) {
+                        uploadedSuccessfully = true;
+                        console.log("☁️ Supabase REST (fallback básico): Presupuesto " + row.id + " guardado con éxito.");
+                    } else {
+                        const retryErrText = await retryRes.text();
+                        if (isNew && window._isSupabaseUniqueConflict(null, retryRes.status, retryErrText)) {
+                            return { success: false, conflict: true, error: retryErrText };
+                        }
+                        lastError = retryErrText;
+                    }
                 }
             } else {
                 uploadedSuccessfully = true;
-                console.log("☁️ Supabase REST Directo: Presupuesto " + row.id + " guardado con éxito.");
+                console.log(`☁️ Supabase REST Directo: Presupuesto ${row.id} ${isNew ? 'insertado (INSERT estricto)' : 'actualizado'} con éxito.`);
             }
 
-            // Guardar items de forma desacoplada también en REST
-            if (Array.isArray(p.items) && p.items.length > 0) {
+            // Guardar items SOLO si la cabecera del presupuesto se guardó con éxito
+            if (uploadedSuccessfully && Array.isArray(p.items) && p.items.length > 0) {
                 try {
-                    await fetch(`${config.url}/rest/v1/presupuesto_items?presupuesto_id=eq.${encodeURIComponent(String(p.id).trim())}`, {
-                        method: 'DELETE',
-                        headers: headers
-                    });
+                    if (!isNew) {
+                        await fetch(`${config.url}/rest/v1/presupuesto_items?presupuesto_id=eq.${encodeURIComponent(String(p.id).trim())}`, {
+                            method: 'DELETE',
+                            headers: headersItems
+                        });
+                    }
 
                     let postRes = await fetch(`${config.url}/rest/v1/presupuesto_items`, {
                         method: 'POST',
-                        headers: headers,
+                        headers: headersItems,
                         body: JSON.stringify(buildItemRows(true))
                     });
 
@@ -3899,7 +4220,7 @@ window.guardarPresupuestoEnSupabase = async function(p) {
                         // Reintentar sin columna moneda si la tabla en Supabase aún no la tiene
                         await fetch(`${config.url}/rest/v1/presupuesto_items`, {
                             method: 'POST',
-                            headers: headers,
+                            headers: headersItems,
                             body: JSON.stringify(buildItemRows(false))
                         });
                     }
@@ -3909,33 +4230,42 @@ window.guardarPresupuestoEnSupabase = async function(p) {
                 }
             }
         } catch(restErr) {
+            lastError = restErr;
             console.warn("Aviso REST Supabase:", restErr);
         }
     }
 
-
     // CAPA 3: Servidor Local Python Backend (/api/sync-presupuesto)
-    if (!uploadedSuccessfully) {
+    if (!uploadedSuccessfully && !conflictDetected) {
         try {
             const beRes = await fetch('/api/sync-presupuesto', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ presupuesto: p })
+                body: JSON.stringify({ presupuesto: p, is_new: isNew })
             });
+            if (beRes.status === 409 && isNew) {
+                return { success: false, conflict: true, error: 'Conflicto de ID único en backend' };
+            }
             if (beRes.ok) {
                 uploadedSuccessfully = true;
                 console.log("☁️ Supabase Backend Proxy: Presupuesto " + p.id + " guardado con éxito.");
             }
         } catch(beErr) {
+            lastError = beErr;
             console.warn("Aviso Backend Proxy:", beErr);
         }
     }
 
-    if (uploadedSuccessfully && typeof window.clearPresupuestoPendingSync === 'function') {
-        window.clearPresupuestoPendingSync(p.id);
+    if (uploadedSuccessfully) {
+        if (Array.isArray(p.items) && p.items.length > 0 && typeof window.savePresupuestoItemsCache === 'function') {
+            try { window.savePresupuestoItemsCache(p.id, p.items); } catch(e) {}
+        }
+        if (typeof window.clearPresupuestoPendingSync === 'function') {
+            window.clearPresupuestoPendingSync(p.id);
+        }
     }
 
-    return { success: uploadedSuccessfully };
+    return { success: uploadedSuccessfully, conflict: conflictDetected, error: lastError };
 };
 
 window.sincronizarEstadoPresupuestoEnSupabase = async function(p) {
@@ -4055,13 +4385,28 @@ window.forzarSincronizacionSupabase = async function() {
                     }
                 });
             }
+            const staleItemPids = [];
             allRemote.forEach(p => {
                 const pid = String(p.id).trim();
-                const cached = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(pid) : null;
-                if (cached && Array.isArray(cached) && cached.length > 0) {
-                    p.items = cached;
-                } else if (existingItemsMap[pid] && Array.isArray(existingItemsMap[pid]) && existingItemsMap[pid].length > 0) {
-                    p.items = existingItemsMap[pid];
+                const oldLocal = existingPedidosMap[pid];
+                const remoteChanged = !oldLocal || (
+                    Number(oldLocal.importe_neto || oldLocal.importe || 0) !== Number(p.importe_neto || 0) ||
+                    String(oldLocal.denominacion || '') !== String(p.denominacion || '') ||
+                    String(oldLocal.cliente_nombre || '') !== String(p.cliente_nombre || '') ||
+                    String(oldLocal.operador || '') !== String(p.operador || '')
+                );
+                if (remoteChanged) {
+                    if (typeof window.invalidatePresupuestoItemsCache === 'function') {
+                        window.invalidatePresupuestoItemsCache(pid);
+                    }
+                    staleItemPids.push(pid);
+                } else {
+                    const cached = (typeof window.getPresupuestoItemsCache === 'function') ? window.getPresupuestoItemsCache(pid) : null;
+                    if (cached && Array.isArray(cached) && cached.length > 0) {
+                        p.items = cached;
+                    } else if (existingItemsMap[pid] && Array.isArray(existingItemsMap[pid]) && existingItemsMap[pid].length > 0) {
+                        p.items = existingItemsMap[pid];
+                    }
                 }
                 if (typeof window.preservarYRestaurarFacturacionPedido === 'function') {
                     window.preservarYRestaurarFacturacionPedido(p, existingPedidosMap[pid]);
@@ -4079,6 +4424,10 @@ window.forzarSincronizacionSupabase = async function() {
                 if (typeof window.syncPresupuestoItemsFromSupabase === 'function') {
                     await window.syncPresupuestoItemsFromSupabase();
                 }
+            } else if (staleItemPids.length > 0 && typeof window.fetchPresupuestoItemsDirect === 'function') {
+                // Refrescar ítems reales desde Supabase para presupuestos nuevos o modificados por otros usuarios
+                const toRefresh = staleItemPids.slice(0, 15);
+                await Promise.all(toRefresh.map(pid => window.fetchPresupuestoItemsDirect(pid).catch(() => {})));
             }
         }
     } catch(err) {
@@ -9828,6 +10177,13 @@ function confirmarPedido() {
 }
 
 window.confirmarConTipoReporte = async function(tipoReporte) {
+    if (window._confirmandoPresupuestoEnCurso) {
+        if (typeof showToast === 'function') {
+            showToast('⏳ Ya se está guardando el presupuesto, aguardá un instante...', 'info');
+        }
+        return;
+    }
+    window._confirmandoPresupuestoEnCurso = true;
     closeModal();
 
     try {
@@ -10056,14 +10412,10 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
         } else {
             const isMec = (reqTipoPresupuesto === 'Mecánico');
             const rubroPrefix = isMec ? '101-MEC' : '102-ELEC';
-            const existingNums = (appData.pedidos || [])
-                .map(p => {
-                    const m = String(p.id || '').match(new RegExp(`^${rubroPrefix}-(\\d+)`));
-                    return m ? parseInt(m[1], 10) : 0;
-                })
-                .filter(n => n > 0);
-            const nextCounter = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1;
-            targetId = `${rubroPrefix}-${String(nextCounter).padStart(4, '0')}`;
+
+            if (typeof showToast === 'function') {
+                showToast('⏳ Reservando número único y guardando presupuesto en la base de datos...', 'info');
+            }
 
             const isComisionista = document.getElementById('req-is-comisionista') ? document.getElementById('req-is-comisionista').checked : false;
             const tipoNvLabel = document.getElementById('req-tipo-nv-val') ? document.getElementById('req-tipo-nv-val').value : 'Presupuesto Consignacion';
@@ -10098,7 +10450,7 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
                 ((newClientResolved && newClientResolved.localidad && newClientResolved.localidad.toUpperCase().includes('SAN MARTIN')) ? 'PGSM' : 'VGG');
 
             const newPedido = {
-                id: targetId,
+                id: '',
                 fecha: getLocalCurrentDateTimeStr(),
                 cliente_id: newClientResolved ? newClientResolved.codigo : (rawClientInputVal && !rawClientInputVal.toUpperCase().includes('CARGILL') ? 'CUSTOM' : '2'),
                 cliente_nombre: newClientResolved ? newClientResolved.nombre : (rawClientInputVal || 'CARGILL SACI'),
@@ -10185,31 +10537,42 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
                 }))
             };
 
+            // ALTA ATÓMICA EN SUPABASE: consulta el último correlativo real y usa INSERT estricto (nunca pisa otro presupuesto)
+            const createRes = (typeof window.crearPresupuestoSeguroEnSupabase === 'function')
+                ? await window.crearPresupuestoSeguroEnSupabase(newPedido, rubroPrefix)
+                : { success: false, error: 'Servicio de guardado seguro no disponible' };
+
+            if (!createRes || !createRes.success || !createRes.id) {
+                console.error('❌ No se pudo confirmar el alta en Supabase (formulario preservado):', createRes);
+                showToast('❌ No se pudo reservar el número en la base de datos. Verificá tu conexión e intentá nuevamente; tus datos siguen cargados.', 'error');
+                return;
+            }
+
+            targetId = createRes.id;
+            newPedido.id = targetId;
+
+            // Evitar duplicados locales con el mismo ID confirmado
+            appData.pedidos = (appData.pedidos || []).filter(x => x && String(x.id).trim() !== String(targetId).trim());
             appData.pedidos.unshift(newPedido);
             if (typeof window.clearPresupuestoFormDraft === 'function') window.clearPresupuestoFormDraft();
-            if (typeof window.markPresupuestoPendingSync === 'function') window.markPresupuestoPendingSync(newPedido);
+            if (typeof window.clearPresupuestoPendingSync === 'function') window.clearPresupuestoPendingSync(targetId);
             if (typeof window.savePresupuestoCotizacion === 'function') {
                 window.savePresupuestoCotizacion(newPedido.id, newPedido.cotizacion_materiales);
             }
+            if (typeof window.savePresupuestoItemsCache === 'function' && Array.isArray(newPedido.items) && newPedido.items.length > 0) {
+                window.savePresupuestoItemsCache(targetId, newPedido.items);
+            }
+            window._presupuestoItemsByPid = window._presupuestoItemsByPid || {};
+            window._presupuestoItemsByPid[String(targetId).trim()] = newPedido.items;
+
             try { saveData(); } catch(e) {}
             if (typeof renderAssignmentsTable === 'function') renderAssignmentsTable();
             if (typeof window.renderFacturacionTable === 'function') window.renderFacturacionTable();
 
-            if (typeof window.guardarPresupuestoEnSupabase === 'function') {
-                window.guardarPresupuestoEnSupabase(newPedido).then(supRes => {
-                    if (supRes && supRes.success) {
-                        console.log(`☁️ Supabase: Presupuesto ${targetId} guardado y sincronizado con éxito.`);
-                        if (typeof window.clearPresupuestoPendingSync === 'function') {
-                            window.clearPresupuestoPendingSync(targetId);
-                        }
-                    }
-                }).catch(err => console.error("Aviso guardando en Supabase:", err));
-            }
-
             if (isReqAuth) {
-                showToast(`✅ Presupuesto ${targetId} ingresado correctamente. Listo para cargar uno nuevo.`, 'success');
+                showToast(`✅ Presupuesto ${targetId} confirmado y guardado en Supabase. Listo para cargar uno nuevo.`, 'success');
             } else {
-                showToast(`✅ Presupuesto ${targetId} ingresado y APROBADO DIRECTAMENTE. Listo para cargar uno nuevo.`, 'success');
+                showToast(`✅ Presupuesto ${targetId} confirmado y APROBADO DIRECTAMENTE en Supabase.`, 'success');
             }
 
             // Cerrar el selector de reporte
@@ -10228,7 +10591,7 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
                 window.goToRequestStep(1);
             }
 
-            // Abrir de inmediato el Comprobante oficial (Detallado o Resumido según lo elegido)
+            // Abrir de inmediato el Comprobante oficial con el ID ya confirmado por Supabase
             setTimeout(() => {
                 verDetallePedido(newPedido.id);
             }, 60);
@@ -10236,6 +10599,8 @@ window.confirmarConTipoReporte = async function(tipoReporte) {
     } catch(err) {
         console.error("Error al confirmar presupuesto:", err);
         showToast("Ocurrió un error al procesar el presupuesto: " + err.message, "error");
+    } finally {
+        window._confirmandoPresupuestoEnCurso = false;
     }
 }
 
@@ -20741,7 +21106,8 @@ window.enviarEmailPedido = function(id) {
     // Sincronizar datos y filas editadas desde el modal si está abierto actualmente
     if (typeof pedidoActivo !== 'undefined' && pedidoActivo && String(pedidoActivo.id) === String(p.id)) {
         p = Object.assign({}, pedidoActivo, p);
-        if (typeof pedidoItems !== 'undefined' && Array.isArray(pedidoItems) && pedidoItems.length > 0) {
+        const isEditingThisActive = (typeof pedidoEdicionTemp !== 'undefined' && pedidoEdicionTemp && pedidoActivo === pedidoEdicionTemp && String(pedidoEdicionTemp.id) === String(p.id));
+        if (isEditingThisActive && typeof pedidoItems !== 'undefined' && Array.isArray(pedidoItems) && pedidoItems.length > 0) {
             p.items = JSON.parse(JSON.stringify(pedidoItems));
             const newAmt = p.items.reduce((sum, item) => {
                 const q = parseFloat(String(item.cantidad || '0').replace(',', '.')) || 0;
@@ -22666,7 +23032,8 @@ window.generarPDFPresupuestoBase64 = async function(p, format = null) {
     }
     if (typeof pedidoActivo !== 'undefined' && pedidoActivo && String(pedidoActivo.id) === String(p.id)) {
         p = Object.assign({}, pedidoActivo, p);
-        if (typeof pedidoItems !== 'undefined' && Array.isArray(pedidoItems) && pedidoItems.length > 0) {
+        const isEditingThisActive = (typeof pedidoEdicionTemp !== 'undefined' && pedidoEdicionTemp && pedidoActivo === pedidoEdicionTemp && String(pedidoEdicionTemp.id) === String(p.id));
+        if (isEditingThisActive && typeof pedidoItems !== 'undefined' && Array.isArray(pedidoItems) && pedidoItems.length > 0) {
             p.items = JSON.parse(JSON.stringify(pedidoItems));
             const newAmt = p.items.reduce((sum, item) => {
                 const q = parseFloat(String(item.cantidad || '0').replace(',', '.')) || 0;
@@ -22796,7 +23163,8 @@ window.descargarPDFPresupuestoDirecto = async function(p, format = null) {
     }
     if (typeof pedidoActivo !== 'undefined' && pedidoActivo && String(pedidoActivo.id) === String(p.id)) {
         p = Object.assign({}, pedidoActivo, p);
-        if (typeof pedidoItems !== 'undefined' && Array.isArray(pedidoItems) && pedidoItems.length > 0) {
+        const isEditingThisActive = (typeof pedidoEdicionTemp !== 'undefined' && pedidoEdicionTemp && pedidoActivo === pedidoEdicionTemp && String(pedidoEdicionTemp.id) === String(p.id));
+        if (isEditingThisActive && typeof pedidoItems !== 'undefined' && Array.isArray(pedidoItems) && pedidoItems.length > 0) {
             p.items = JSON.parse(JSON.stringify(pedidoItems));
             const newAmt = p.items.reduce((sum, item) => {
                 const q = parseFloat(String(item.cantidad || '0').replace(',', '.')) || 0;
@@ -22935,7 +23303,8 @@ window.abrirPDFPresupuesto = async function(id = null, format = null) {
     }
 
     if (activeP && String(p.id).trim() === String(activeP.id).trim()) {
-        if (Array.isArray(pedidoItems) && pedidoItems.length > 0) {
+        const isEditingThisActive = (typeof pedidoEdicionTemp !== 'undefined' && pedidoEdicionTemp && activeP === pedidoEdicionTemp && String(pedidoEdicionTemp.id).trim() === String(p.id).trim());
+        if (isEditingThisActive && Array.isArray(pedidoItems) && pedidoItems.length > 0) {
             p.items = JSON.parse(JSON.stringify(pedidoItems));
             const newAmt = p.items.reduce((sum, item) => {
                 const q = parseFloat(String(item.cantidad || '0').replace(',', '.')) || 0;

@@ -116,62 +116,67 @@ def send_email_smtp(to_emails, subject, html_content, text_content=None, reply_t
 
                     subtype = "pdf" if filename.lower().endswith(".pdf") else "octet-stream"
                     part = MIMEApplication(file_bytes, _subtype=subtype)
+                    part.set_param("name", filename)
                     part.add_header("Content-Disposition", "attachment", filename=filename)
-                    part.add_header("Content-Type", f"application/{subtype}; name=\"{filename}\"")
                     msg.attach(part)
                     print(f"📎 [ATTACHMENT] Adjuntado archivo '{filename}' ({len(file_bytes)} bytes)", flush=True)
                 except Exception as att_err:
                     print(f"⚠️ [ATTACHMENT ERROR] Error al procesar adjunto {att.get('filename')}: {att_err}", flush=True)
                     traceback.print_exc()
                     
-        try:
-            context = ssl.create_default_context()
-            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context, timeout=45) as server:
-                server.login(SMTP_USER, SMTP_PASS)
-                server.sendmail(SMTP_USER, all_recipients, msg.as_string())
-        except (ssl.SSLCertVerificationError, ssl.SSLError) as ssl_err:
-            print(f"⚠️ [SMTP SSL Fallback] Verificación estricta falló ({ssl_err}), reintentando con contexto permisivo...", flush=True)
+        # Conexión SMTP robusta con múltiples niveles de fallback
+        connected_and_sent = False
+        last_smtp_error = None
+        
+        strategies = [
+            ("host_ssl_default", SMTP_HOST, SMTP_PORT, "ssl", True),
+            ("host_ssl_unverified", SMTP_HOST, SMTP_PORT, "ssl", False),
+            ("host_starttls_default", SMTP_HOST, 587, "starttls", True),
+            ("host_starttls_unverified", SMTP_HOST, 587, "starttls", False),
+            ("ip_ssl_unverified", "200.58.112.220", 465, "ssl", False),
+            ("ip_starttls_unverified", "200.58.112.220", 587, "starttls", False),
+        ]
+
+        for method_name, host, port, mode, verify in strategies:
             try:
-                context = ssl._create_unverified_context()
-                with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context, timeout=45) as server:
-                    server.login(SMTP_USER, SMTP_PASS)
-                    server.sendmail(SMTP_USER, all_recipients, msg.as_string())
-            except Exception as e_unver:
-                print(f"⚠️ [SMTP SSL 465 Fallback] Falló SSL ({e_unver}), reintentando STARTTLS en puerto 587...", flush=True)
-                with smtplib.SMTP(SMTP_HOST, 587, timeout=45) as server:
-                    server.starttls()
-                    server.login(SMTP_USER, SMTP_PASS)
-                    server.sendmail(SMTP_USER, all_recipients, msg.as_string())
-        except Exception as e_ssl:
-            print(f"⚠️ [SMTP Fallback] Falló conexión con {SMTP_HOST} ({e_ssl}), reintentando por IP directa 200.58.112.220...", flush=True)
-            try:
-                context = ssl._create_unverified_context()
-                with smtplib.SMTP_SSL("200.58.112.220", 465, context=context, timeout=45) as server:
-                    server.login(SMTP_USER, SMTP_PASS)
-                    server.sendmail(SMTP_USER, all_recipients, msg.as_string())
-            except Exception as e_ip:
-                print(f"⚠️ [SMTP Fallback IP] Falló SSL por IP ({e_ip}), reintentando STARTTLS 587 por IP...", flush=True)
-                with smtplib.SMTP("200.58.112.220", 587, timeout=45) as server:
-                    server.starttls()
-                    server.login(SMTP_USER, SMTP_PASS)
-                    server.sendmail(SMTP_USER, all_recipients, msg.as_string())
-            
-        print(f"📧 [SMTP SUCCESS] Correo enviado exitosamente a: {all_recipients} | Asunto: {subject} | Adjuntos: {len(attachments or [])}", flush=True)
+                if mode == "ssl":
+                    ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+                    with smtplib.SMTP_SSL(host, port, context=ctx, timeout=35) as server:
+                        server.login(SMTP_USER, SMTP_PASS)
+                        server.sendmail(SMTP_USER, all_recipients, msg.as_string())
+                else: # starttls
+                    ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+                    with smtplib.SMTP(host, port, timeout=35) as server:
+                        server.starttls(context=ctx)
+                        server.login(SMTP_USER, SMTP_PASS)
+                        server.sendmail(SMTP_USER, all_recipients, msg.as_string())
+                connected_and_sent = True
+                print(f"📧 [SMTP SUCCESS] Enviado con éxito vía {method_name} ({host}:{port}) a: {all_recipients} | Asunto: {subject} | Adjuntos: {len(attachments or [])}", flush=True)
+                break
+            except Exception as err:
+                last_smtp_error = err
+                print(f"⚠️ [SMTP Method {method_name} Failed] {host}:{port} -> {err}", flush=True)
+
+        if not connected_and_sent:
+            print(f"❌ [SMTP FAILURE] Todos los métodos fallaron. Último error: {last_smtp_error}", flush=True)
+            return {"success": False, "error": f"Error de conexión SMTP: {last_smtp_error}"}
+
         return {"success": True, "recipients": all_recipients, "attachments_count": len(attachments or [])}
     except Exception as e:
         print(f"❌ [SMTP Error] Falló el envío de correo a {to_emails}: {e}")
         traceback.print_exc()
         return {"success": False, "error": str(e)}
 
-def supabase_request(endpoint, method="GET", data=None):
+def supabase_request(endpoint, method="GET", data=None, prefer="resolution=merge-duplicates"):
     """Realiza peticiones seguras a la API REST de Supabase"""
     url = f"{SUPABASE_URL}/rest/v1/{endpoint}"
     headers = {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {SUPABASE_KEY}",
-        "Content-Type": "application/json",
-        "Prefer": "resolution=merge-duplicates"
+        "Content-Type": "application/json"
     }
+    if prefer:
+        headers["Prefer"] = prefer
     
     body = json.dumps(data).encode("utf-8") if data is not None else None
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
@@ -490,6 +495,7 @@ class SGBackendHandler(SimpleHTTPRequestHandler):
         # 4. Sincronización Automática de Presupuesto a Supabase desde Frontend
         if path == "/api/sync-presupuesto":
             p = payload.get("presupuesto") or payload
+            is_new = bool(payload.get("is_new"))
             if not p or not p.get("id"):
                 self.send_json_response({"success": False, "error": "Faltan datos del presupuesto"}, status=400)
                 return
@@ -523,23 +529,42 @@ class SGBackendHandler(SimpleHTTPRequestHandler):
                 "fecha_fin": str(p.get("meca_fecha_fin") or p.get("fecha_fin") or "").strip(),
                 "propuesta": str(p.get("meca_propuesta") or p.get("propuesta") or "").strip(),
                 "personal": str(p.get("meca_personal") or p.get("personal") or "").strip(),
-                "exclusiones": str(p.get("meca_exclusiones") or p.get("exclusiones") or "").strip()
+                "exclusiones": str(p.get("meca_exclusiones") or p.get("exclusiones") or "").strip(),
+                "observaciones": str(p.get("observaciones") or p.get("meca_observaciones") or p.get("motivo") or "").strip()
             }
 
-            res_pres = supabase_request("presupuestos", method="POST", data=[pres_row])
+            # Para presupuestos NUEVOS usar INSERT estricto (nunca merge-duplicates) para impedir colisiones
+            prefer_hdr = "return=representation" if is_new else "resolution=merge-duplicates"
+            res_pres = supabase_request("presupuestos", method="POST", data=[pres_row], prefer=prefer_hdr)
+            if isinstance(res_pres, dict) and res_pres.get("error") and "observaciones" in str(res_pres.get("message") or "").lower():
+                pres_row_no_obs = {k: v for k, v in pres_row.items() if k != "observaciones"}
+                res_pres = supabase_request("presupuestos", method="POST", data=[pres_row_no_obs], prefer=prefer_hdr)
             if isinstance(res_pres, dict) and res_pres.get("error"):
+                err_code = res_pres.get("code")
+                err_msg = str(res_pres.get("message") or "")
+                if is_new and (err_code == 409 or "23505" in err_msg or "duplicate key" in err_msg.lower()):
+                    print(f"⚠️ [Backend Conflict Presupuesto] ID {p_id} ya existe en Supabase.")
+                    self.send_json_response({"success": False, "conflict": True, "error": res_pres}, status=409)
+                    return
                 print(f"❌ [Backend Sync Error Presupuesto] {res_pres}")
                 self.send_json_response({"success": False, "error": res_pres}, status=500)
                 return
 
             raw_items = p.get("items") or []
             if isinstance(raw_items, list) and len(raw_items) > 0:
-                supabase_request(f"presupuesto_items?presupuesto_id=eq.{p_id}", method="DELETE")
+                if not is_new:
+                    supabase_request(f"presupuesto_items?presupuesto_id=eq.{p_id}", method="DELETE")
                 item_rows = []
                 for idx, it in enumerate(raw_items):
                     cant = float(it.get("cantidad") if it.get("cantidad") not in ("-", None, "") else 1)
-                    pu = float(it.get("precio") if it.get("precio") not in ("-", None, "") else (it.get("precio_unitario") or 0))
-                    sub = float(it.get("subtotal") if it.get("subtotal") not in ("-", None, "") else (cant * pu))
+                    mon = str(it.get("moneda") or "ARS").upper().strip()
+                    is_usd = mon in ("USD", "U$D")
+                    if is_usd:
+                        pu = float(it.get("precio_usd") if it.get("precio_usd") not in ("-", None, "") else (it.get("precio") if it.get("precio") not in ("-", None, "") else (it.get("precio_unitario") or 0)))
+                        sub = float(it.get("subtotal_usd") if it.get("subtotal_usd") not in ("-", None, "") else (cant * pu))
+                    else:
+                        pu = float(it.get("precio") if it.get("precio") not in ("-", None, "") else (it.get("precio_unitario") or 0))
+                        sub = float(it.get("subtotal") if it.get("subtotal") not in ("-", None, "") else (cant * pu))
                     item_rows.append({
                         "id": f"{p_id}-ITM-{str(idx + 1).zfill(2)}",
                         "presupuesto_id": p_id,
@@ -551,6 +576,7 @@ class SGBackendHandler(SimpleHTTPRequestHandler):
                         "unidad": str(it.get("unidad") or it.get("udm") or "UN"),
                         "precio_unitario": pu,
                         "subtotal": sub,
+                        "moneda": "USD" if is_usd else "ARS",
                         "orden": idx + 1
                     })
                 supabase_request("presupuesto_items", method="POST", data=item_rows)
@@ -606,12 +632,17 @@ def email_queue_worker():
                         )
 
                         if res.get("success"):
-                            patch_data = {"estado": "enviado", "procesado_en": datetime.now().isoformat()}
+                            patch_data = {"estado": "enviado", "procesado_en": datetime.now().isoformat(), "enviado_en": datetime.now().isoformat()}
                             print(f"✅ [EMAIL WORKER] Enviado OK: {mail_id}", flush=True)
                         else:
                             err_msg = res.get("error", "Error desconocido")
-                            patch_data = {"estado": "error", "error_mensaje": err_msg[:500], "procesado_en": datetime.now().isoformat()}
-                            print(f"❌ [EMAIL WORKER] Error en {mail_id}: {err_msg}", flush=True)
+                            retries = int(row.get("intentos") or 0) + 1
+                            if retries < 3:
+                                patch_data = {"intentos": retries, "error_mensaje": f"Reintento {retries}/3: {err_msg[:400]}"}
+                                print(f"⏳ [EMAIL WORKER] Reintento {retries}/3 para {mail_id}: {err_msg}", flush=True)
+                            else:
+                                patch_data = {"estado": "error", "intentos": retries, "error_mensaje": err_msg[:500], "procesado_en": datetime.now().isoformat()}
+                                print(f"❌ [EMAIL WORKER] Error definitivo en {mail_id}: {err_msg}", flush=True)
 
                         # Actualizar el estado en Supabase vía PATCH
                         endpoint = f"cola_emails?id=eq.{urllib.parse.quote(str(mail_id))}"
@@ -621,12 +652,20 @@ def email_queue_worker():
                         print(f"⚠️ [EMAIL WORKER] Excepción procesando {mail_id}: {row_err}", flush=True)
                         traceback.print_exc()
                         try:
+                            retries = int(row.get("intentos") or 0) + 1
                             endpoint = f"cola_emails?id=eq.{urllib.parse.quote(str(mail_id))}"
-                            supabase_request(endpoint, method="PATCH", data={
-                                "estado": "error",
-                                "error_mensaje": str(row_err)[:500],
-                                "procesado_en": datetime.now().isoformat()
-                            })
+                            if retries < 3:
+                                supabase_request(endpoint, method="PATCH", data={
+                                    "intentos": retries,
+                                    "error_mensaje": f"Reintento {retries}/3 (excepción): {str(row_err)[:400]}"
+                                })
+                            else:
+                                supabase_request(endpoint, method="PATCH", data={
+                                    "estado": "error",
+                                    "intentos": retries,
+                                    "error_mensaje": str(row_err)[:500],
+                                    "procesado_en": datetime.now().isoformat()
+                                })
                         except Exception:
                             pass
         except Exception as worker_err:

@@ -123,6 +123,86 @@ ALTER TABLE public.presupuestos ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Permitir acceso presupuestos" ON public.presupuestos;
 CREATE POLICY "Permitir acceso presupuestos" ON public.presupuestos FOR ALL USING (true) WITH CHECK (true);
 
+-- ====================================================================
+-- BLINDAJE ANTI-COLISIÓN MULTIUSUARIO EN POSTGRESQL
+-- Garantiza correlativos únicos atómicos aunque decenas de usuarios creen
+-- presupuestos al mismo milisegundo, e impide sobrescrituras desde tabs viejos.
+-- ====================================================================
+CREATE TABLE IF NOT EXISTS public.presupuesto_correlativos (
+    prefijo TEXT PRIMARY KEY,
+    ultimo_numero INTEGER NOT NULL DEFAULT 0
+);
+
+ALTER TABLE public.presupuesto_correlativos ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Permitir acceso correlativos" ON public.presupuesto_correlativos;
+CREATE POLICY "Permitir acceso correlativos" ON public.presupuesto_correlativos
+    FOR ALL USING (true) WITH CHECK (true);
+
+CREATE OR REPLACE FUNCTION public.obtener_siguiente_id_presupuesto(p_prefijo TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_max_tabla INTEGER;
+    v_actual INTEGER;
+    v_nuevo INTEGER;
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('presupuesto_seq_' || p_prefijo));
+
+    SELECT COALESCE(MAX(
+        NULLIF(regexp_replace(id, '^' || p_prefijo || '-', ''), '')::INTEGER
+    ), 0)
+    INTO v_max_tabla
+    FROM public.presupuestos
+    WHERE id ~ ('^' || p_prefijo || '-[0-9]+$');
+
+    INSERT INTO public.presupuesto_correlativos (prefijo, ultimo_numero)
+    VALUES (p_prefijo, v_max_tabla)
+    ON CONFLICT (prefijo) DO NOTHING;
+
+    SELECT ultimo_numero INTO v_actual
+    FROM public.presupuesto_correlativos
+    WHERE prefijo = p_prefijo
+    FOR UPDATE;
+
+    v_nuevo := GREATEST(v_actual, v_max_tabla) + 1;
+
+    UPDATE public.presupuesto_correlativos
+    SET ultimo_numero = v_nuevo
+    WHERE prefijo = p_prefijo;
+
+    RETURN p_prefijo || '-' || LPAD(v_nuevo::TEXT, 4, '0');
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.obtener_siguiente_id_presupuesto(TEXT) TO anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.bloquear_sobrescritura_presupuesto()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF OLD.fecha IS NOT NULL AND NEW.fecha IS NOT NULL
+       AND OLD.fecha::text <> NEW.fecha::text
+       AND (
+           COALESCE(LOWER(TRIM(OLD.operador)), '') <> COALESCE(LOWER(TRIM(NEW.operador)), '')
+           OR COALESCE(UPPER(TRIM(OLD.cliente_nombre)), '') <> COALESCE(UPPER(TRIM(NEW.cliente_nombre)), '')
+       )
+    THEN
+        RAISE EXCEPTION 'Conflicto de número de presupuesto (%): ya pertenece a otro presupuesto. Recargá la aplicación.', OLD.id
+            USING ERRCODE = '23505';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_bloquear_sobrescritura_presupuesto ON public.presupuestos;
+CREATE TRIGGER trg_bloquear_sobrescritura_presupuesto
+    BEFORE UPDATE ON public.presupuestos
+    FOR EACH ROW
+    EXECUTE FUNCTION public.bloquear_sobrescritura_presupuesto();
+
 -- TABLA: TARIFARIO (Catálogo de Precios de Ítems en Tiempo Real)
 CREATE TABLE IF NOT EXISTS public.tarifario (
     id TEXT PRIMARY KEY,
